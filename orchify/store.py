@@ -215,6 +215,7 @@ class SQLiteRunStore(RunStore):
         with conn:
             conn.execute('PRAGMA journal_mode=WAL')
             conn.execute('PRAGMA synchronous=NORMAL')
+            conn.execute('PRAGMA busy_timeout=30000')
             conn.execute(
                 'CREATE TABLE IF NOT EXISTS runs ('
                 'run_id TEXT PRIMARY KEY, kind TEXT, status TEXT, model TEXT,'
@@ -390,15 +391,37 @@ class RedisRunStore(RunStore):
         if stop == -2:
             return []
         client = self._ensure()
-        ids = client.zrevrange(self._index_key, 0, stop)
-        if not ids:
-            return []
-        rows = client.hmget(self._records_key, ids)
-        items = [json.loads(raw) for raw in rows if raw]
-        if kind is not None:
-            items = [item for item in items if item.get('kind') == kind]
-        if status is not None:
-            items = [item for item in items if item.get('status') == status]
+        wanted = None if limit is None or limit < 0 else int(limit)
+        if kind is None and status is None:
+            ids = client.zrevrange(self._index_key, 0, stop)
+            if not ids:
+                return []
+            rows = client.hmget(self._records_key, ids)
+            return [json.loads(raw) for raw in rows if raw]
+
+        # Filtering after one page could return fewer rows than asked for even
+        # when older matches exist; page through the index until the limit is met.
+        items: List[Dict[str, Any]] = []
+        offset, page = 0, max(200, 50 if wanted is None else wanted)
+        while wanted is None or len(items) < wanted:
+            ids = client.zrevrange(self._index_key, offset, offset + page - 1)
+            if not ids:
+                break
+            rows = client.hmget(self._records_key, ids)
+            for raw in rows:
+                if not raw:
+                    continue
+                item = json.loads(raw)
+                if kind is not None and item.get('kind') != kind:
+                    continue
+                if status is not None and item.get('status') != status:
+                    continue
+                items.append(item)
+                if wanted is not None and len(items) >= wanted:
+                    break
+            if len(ids) < page:
+                break
+            offset += page
         return items
 
     def delete(self, run_id: str) -> bool:

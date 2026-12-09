@@ -140,6 +140,29 @@ agent = Agent.from_env(
 print(agent.ask("What's the weather in Tokyo?"))
 ```
 
+## Choosing Tools, Prompt Cache and Schemas
+
+```python
+agent = Agent.from_env(
+    name="Picker",
+    system_prompt="Answer with the right tool.",
+    tools=[search, calculator],
+    tool_choice="required",       # 'auto' / 'none' / 'required' / {"type": "function", ...}
+    parallel_tool_calls=False,     # OpenAI-compatible providers
+    prompt_cache=True,             # OpenAI prompt_cache_key, Anthropic cache_control on system
+    json_format={                   # native json_schema (OpenAI-compatible) or json_object
+        "name": "report",
+        "strict": True,
+        "schema": {"type": "object", "properties": {"summary": {"type": "string"}},
+                   "required": ["summary"]},
+    },
+)
+```
+
+`Agent(..., extra_data={...})` remains the escape hatch for any provider option the
+library does not wrap. Pricing and capability detection for the bundled model
+snapshot live in `orchify/models.py`; override prices with `ORCHIFY_PRICE_TABLE`.
+
 ## Examples
 
 Runnable scripts live in `examples/`:
@@ -179,25 +202,30 @@ ORCHIFY_API_KEYS=dev-key python examples/serve_api.py   # require a key
 
 | Method | Path | Purpose |
 | --- | --- | --- |
-| `GET` | `/api/health` | Process + engine state (the only unauthenticated data route) |
+| `GET` | `/api/health` | Process + engine state (unauthenticated) |
 | `POST` | `/api/chat` | Submit a task, returns `run_id` immediately |
 | `GET` | `/api/sessions` | Live sessions, LRU order |
 | `DELETE` | `/api/sessions/{id}` | Forget one conversation (a running run keeps going) |
-| `GET` | `/api/runs` | Live + finished runs, newest first, with `tokens`/`cost_usd` |
+| `GET` | `/api/runs` | Live + finished runs, newest first, with `tokens`/`cost_usd`, paginated (`?limit&offset&has_more`) |
 | `GET` | `/api/runs/{id}` | One run: status, answer, usage, budget, cost |
-| `GET` | `/api/runs/{id}/events` | Incremental timeline (`?since=`), plus `finished` |
-| `GET` | `/api/runs/{id}/events/stream` | The same timeline as server-sent events |
+| `DELETE` | `/api/runs/{id}` | Drop one run from the event buffer (storage history is untouched) |
+| `GET` | `/api/runs/{id}/events` | Incremental timeline (`?since=&limit=`), plus `finished`/`has_more` |
+| `GET` | `/api/runs/{id}/events/stream` | The same timeline as server-sent events, with `id:` frames + token-level `agent:answer` (resume via `Last-Event-ID` or `?since=`) |
 | `POST` | `/api/runs/{id}/control/{action}` | `stop` / `pause` / `resume` a live run |
 | `GET` | `/api/approvals` | Pending approvals, with the exact `args` |
 | `POST` | `/api/approvals/{id}/approve` | Approve |
 | `POST` | `/api/approvals/{id}/reject` | Deny — the reason goes back to the agent |
 | `POST` | `/api/approvals/{id}/answer` | Answer an `ask_user` question |
 | `GET` | `/metrics` | Prometheus text exposition |
+| `GET` | `/api/version` | Library/API version + configured model (unauthenticated) |
+| `GET` | `/api/ready` | Readiness: event log attached, broker thread alive (unauthenticated) |
 
 Production knobs come from `create_app(...)` arguments or the environment:
 `ORCHIFY_API_KEYS` (comma separated, rotation friendly), `ORCHIFY_SESSION_RUNS` /
 `ORCHIFY_SESSION_WINDOW` (per-session rate limit), `ORCHIFY_MAX_CONCURRENT_RUNS`
-(global concurrency) and `ORCHIFY_SSE_TIMEOUT` (idle limit of the event stream).
+(global concurrency), `ORCHIFY_SSE_TIMEOUT` (idle limit of the event stream),
+`ORCHIFY_CORS_ORIGINS` (browser origins) and `ORCHIFY_WEBHOOK_URL` /
+`ORCHIFY_WEBHOOK_SECRET` (terminal run events pushed to your endpoint).
 
 Two things worth knowing before wiring a frontend:
 
@@ -245,9 +273,13 @@ Optional runtime tuning (all have safe defaults):
 | `ORCHIFY_RUN_OUTCOME_LIMIT` | `256` | Finished-run outcomes the broker remembers for late readers; `0` disables the registry. |
 | `ORCHIFY_TOOL_TIMEOUT` | unset (wait forever) | Seconds an async tool may run before it is abandoned. |
 | `ORCHIFY_TOOL_POLICY` | unset | Default tool permission policy for every agent, e.g. `read_*=allow,bash=deny,write_*=ask`. Rules match the tool name as a glob; the first match wins. |
+| `ORCHIFY_TOOL_POLICY_STRICT` | `0` | Set to `1` to fail startup on malformed `ORCHIFY_TOOL_POLICY` entries instead of warning and skipping them. |
+| `ORCHIFY_TOOL_CACHE_WAIT` | `300` | Seconds a cache follower waits for the in-flight leader (`0` waits forever); on timeout it runs the tool itself. |
 | `ORCHIFY_HTTP_TIMEOUT` | connect `15` / read `600` / write `60` / pool `60` | Shared HTTP client timeout, in seconds (one number applies to every phase). `0`/`off`/`none`/`inf` disables it. |
+| `ORCHIFY_HTTP_MAX_CONNECTIONS` / `ORCHIFY_HTTP_MAX_KEEPALIVE` | `100` / `20` | Size of the shared HTTP client pool; raise both for high fan-out servers. |
 | `ORCHIFY_LLM_MAX_RETRIES` | `2` | Retries when the provider stream fails **before** producing any data. |
 | `ORCHIFY_LLM_RETRY_BACKOFF` | `0.5` | Base seconds of the exponential backoff (capped at `30`); a `Retry-After` header wins. |
+| `ORCHIFY_RETRY_JITTER` | `0.25` | Fraction of random jitter applied to every retry delay (`0` disables it); `529 Overloaded` is retried like `429`. |
 | `ORCHIFY_MANAGER_ENABLED` | `1` | `0` disables the global manager entirely: no event tap, no registry, no cost. |
 | `ORCHIFY_MANAGER_HISTORY` | `200` | Finished runs (and decided approvals) the manager retains; `0` keeps none. |
 | `ORCHIFY_MANAGER_EVENTS` | `500` | Events kept in the manager's ring buffer; `0` keeps none. |
@@ -258,6 +290,9 @@ Optional runtime tuning (all have safe defaults):
 | `ORCHIFY_SESSION_RUNS` | `0` (off) | Runs one session may submit per `ORCHIFY_SESSION_WINDOW`. |
 | `ORCHIFY_SESSION_WINDOW` | `60` | Length of the per-session quota window, in seconds. |
 | `ORCHIFY_SSE_TIMEOUT` | `1800` | Seconds an idle `/events/stream` connection is kept open before `event: timeout`. |
+| `ORCHIFY_CORS_ORIGINS` | unset | Comma-separated origins allowed to call the HTTP API from a browser (adds `CORSMiddleware`). |
+| `ORCHIFY_WEBHOOK_URL` | unset | POST each terminal run event (`run:finish`/`agent:abort`) to this URL; delivery is best-effort, failures are debug-logged and never affect the run. |
+| `ORCHIFY_WEBHOOK_SECRET` | unset | Shared secret sent as `X-Webhook-Secret` on webhook deliveries. |
 | `ORCHIFY_SESSION_TOKENS` | `0` (off) | Tokens one session may spend in total before `429`; charged from each run's usage. |
 | `ORCHIFY_SESSION_COST` | `0` (off) | USD one session may spend (`ORCHIFY_PRICE_TABLE` prices); unbudgeted = off. |
 | `ORCHIFY_RUN_STORE` | unset (memory) | Where finished runs live: `memory`, `sqlite:var/runs.db`, `redis://host:6379/0` (or any SQLite path). |

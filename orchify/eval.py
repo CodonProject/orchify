@@ -19,6 +19,7 @@ import json
 import os
 import re
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Iterable, List, Optional, Union
 
@@ -429,7 +430,8 @@ def run_dataset(cases: Iterable[Case], *, agent: Any = None,
                 scorer: Union[str, Scorer] = 'contains',
                 max_steps: int = 8,
                 reset: bool = True,
-                timeout: Optional[float] = None) -> EvalReport:
+                timeout: Optional[float] = None,
+                workers: int = 1) -> EvalReport:
     '''Run every case through an agent and score the answers.
 
     Args:
@@ -442,20 +444,27 @@ def run_dataset(cases: Iterable[Case], *, agent: Any = None,
         max_steps (int): Step budget per case.
         reset (bool): Reset a shared agent between cases.
         timeout (Optional[float]): Per-case timeout in seconds.
+        workers (int): Cases run concurrently; needs an ``agent_factory`` so no
+            agent is shared between threads.
 
     Returns:
         EvalReport: Every result plus aggregate counters.
 
     Raises:
-        EvalError: Without an agent or factory, or with an unknown scorer.
+        EvalError: Without an agent or factory, or with an unknown scorer, or
+            when ``workers > 1`` is combined with one shared agent.
     '''
     if agent is None and agent_factory is None:
         raise EvalError('run_dataset needs an agent or an agent_factory')
     case_list = list(cases)
     function = resolve_scorer(scorer)
     label = scorer if isinstance(scorer, str) else getattr(scorer, '__name__', 'scorer')
-    results: List[Result] = []
-    for case in case_list:
+    workers = max(1, int(workers or 1))
+    if workers > 1 and agent_factory is None:
+        raise EvalError('concurrent eval needs an agent_factory; a shared agent is '
+                        'not thread-safe')
+
+    def _run_case(case: Case) -> Result:
         instance = agent_factory(case) if agent_factory is not None else agent
         if reset and agent_factory is None and hasattr(instance, 'reset'):
             instance.reset()
@@ -468,7 +477,13 @@ def run_dataset(cases: Iterable[Case], *, agent: Any = None,
             error = f'{type(exc).__name__}: {exc}'
         elapsed = time.perf_counter() - started
         passed, detail = (False, '') if error else score(function, case, answer)
-        results.append(Result(case=case, answer=str(answer or ''), passed=passed,
-                              detail=detail, error=error, seconds=elapsed))
         logger.debug('eval %s: %s (%.2fs)', case.name, 'pass' if passed else 'fail', elapsed)
+        return Result(case=case, answer=str(answer or ''), passed=passed,
+                      detail=detail, error=error, seconds=elapsed)
+
+    if workers > 1:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            results = list(pool.map(_run_case, case_list))
+    else:
+        results = [_run_case(case) for case in case_list]
     return EvalReport(results, scorer=str(label))

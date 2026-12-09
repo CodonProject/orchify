@@ -301,6 +301,15 @@ def test_plugin_middleware_targets_llm_and_agents():
     detached.middleware(Middleware(name='deferred'))
     assert logged and 'deferred' in logged[-1]
 
+    # The deferred middleware is replayed once the manager learns an LLM.
+    manager = PluginManager(broker=orchify_broker)
+    registered = manager.register(MwPlugin)
+    registered.middleware(Middleware(name='registered-later'))
+    late_llm = FakeLLM([[final('x')]])
+    manager.configure(llm=late_llm)
+    assert [mw.name for mw in late_llm.middlewares] == ['registered-later']
+    manager.unregister('demo-mw')
+
 
 def test_plugin_get_config_reads_the_run_context():
     '''Plugin configuration is read from the active run context.'''

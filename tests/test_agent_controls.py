@@ -1,5 +1,7 @@
 import os
 import sys
+import threading
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -274,6 +276,40 @@ def test_control_update_messages_replace_and_truncate():
     assert sent[0] == {'role': 'system', 'content': 'sys'}, sent
     assert 'hi' not in [m.get('content') for m in sent], sent
     print('ok  control:update_messages replace/truncate reshape the next request')
+
+
+def test_stop_interrupts_a_running_tool():
+    '''control:stop cancels in-flight tools instead of waiting for them.'''
+    started = threading.Event()
+    release = threading.Event()
+
+    def slow():
+        '''Block until the test releases it.'''
+        started.set()
+        release.wait(10)
+        return 'late result'
+
+    tool_step = {'final': {'content': 'need time', 'reasoning': '',
+                           'tool_calls': [tool_call('slow', '{}')]}}
+    agent = Agent(name='slow-tool', llm=FakeLLM([[tool_step], [final('done')]]),
+                  system_prompt='sys',
+                  tools=[Tool(func=slow, name='slow', description='Block for a while')])
+    rec = Recorder()
+    try:
+        run_id = agent.run('hi', max_steps=3)
+        assert wait_until(started.is_set, timeout=5)
+        started_at = time.monotonic()
+        orchify_broker.feedback('control:stop', run_id=run_id)
+        event = wait_finish(rec, timeout=5)
+        elapsed = time.monotonic() - started_at
+        assert event.payload['stopped'] is True
+        assert elapsed < 3.0, elapsed
+        finishes = [e for e in rec.of('tool:call:finish') if e.tool_name == 'slow']
+        assert len(finishes) == 1, finishes
+        assert 'stopped before' in finishes[0].payload['result']
+    finally:
+        release.set()
+        rec.close()
 
 
 def test_pause_then_stop_ends_the_run():

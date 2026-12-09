@@ -13,10 +13,16 @@ Attributes:
 
 import json
 import re
-from typing import Any, Dict, Iterable, List, Optional
+from functools import lru_cache
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 CHARS_PER_TOKEN = 4.0
 MESSAGE_OVERHEAD = 4
+
+#: Bounded memo of ``(id(obj), obj) -> serialized``; keeping ``obj`` alive makes
+#: the id safe and lets the same tool schema/message be reused across steps.
+_SERIALIZED: Dict[int, Tuple[Any, str]] = {}
+_SERIALIZED_MAX = 256
 
 _CJK_RANGES = (
     (0x2E80, 0x2EFF),    # CJK radicals
@@ -62,6 +68,28 @@ def count_cjk(text: str) -> int:
     return _CJK_PATTERN.subn('', text)[1]
 
 
+@lru_cache(maxsize=2048)
+def _count_tokens_cached(text: str) -> int:
+    '''Estimate tokens for one immutable string (memoized).
+
+    The same message list is re-measured on every step and every budget check;
+    content strings do not change, so the scan only needs to run once per
+    distinct string.
+
+    Args:
+        text (str): Text to measure.
+
+    Returns:
+        int: Estimated token count.
+    '''
+    length = len(text)
+    if text.isascii():
+        return max(1, int(length / CHARS_PER_TOKEN + 0.9999))
+    wide = count_cjk(text)
+    narrow = length - wide
+    return max(1, wide + int(narrow / CHARS_PER_TOKEN + 0.9999))
+
+
 def estimate_tokens(text: Optional[str]) -> int:
     '''Estimate the number of tokens in a string.
 
@@ -73,12 +101,34 @@ def estimate_tokens(text: Optional[str]) -> int:
     '''
     if not text:
         return 0
-    length = len(text)
-    if text.isascii():
-        return max(1, int(length / CHARS_PER_TOKEN + 0.9999))
-    wide = count_cjk(text)
-    narrow = length - wide
-    return max(1, wide + int(narrow / CHARS_PER_TOKEN + 0.9999))
+    return _count_tokens_cached(text)
+
+
+def _serialize(obj: Any) -> str:
+    '''Serialize a tool-schema or tool-call list once per live object.
+
+    ``json.dumps`` of the same tools list ran on every step; caching it removes
+    the repeated scan without ever keeping more than ``_SERIALIZED_MAX`` lists.
+
+    Args:
+        obj (Any): JSON-able value to serialize.
+
+    Returns:
+        str: JSON text.
+
+    Raises:
+        TypeError: When ``obj`` is not JSON-serializable.
+        ValueError: When ``obj`` cannot be encoded.
+    '''
+    key = id(obj)
+    cached = _SERIALIZED.get(key)
+    if cached is not None and cached[0] is obj:
+        return cached[1]
+    text = json.dumps(obj, ensure_ascii=False)
+    if len(_SERIALIZED) >= _SERIALIZED_MAX:
+        _SERIALIZED.pop(next(iter(_SERIALIZED)))
+    _SERIALIZED[key] = (obj, text)
+    return text
 
 
 def estimate_texts(texts: Iterable[Optional[str]]) -> int:
@@ -116,7 +166,7 @@ def estimate_message(message: Dict[str, Any]) -> int:
     tool_calls = message.get('tool_calls')
     if tool_calls:
         try:
-            total += estimate_tokens(json.dumps(tool_calls, ensure_ascii=False))
+            total += estimate_tokens(_serialize(tool_calls))
         except (TypeError, ValueError):
             total += estimate_tokens(str(tool_calls))
     if message.get('tool_call_id'):
@@ -151,7 +201,7 @@ def estimate_tools(tools: Optional[List[Dict[str, Any]]]) -> int:
     if not tools:
         return 0
     try:
-        return estimate_tokens(json.dumps(tools, ensure_ascii=False))
+        return estimate_tokens(_serialize(tools))
     except (TypeError, ValueError):
         return estimate_tokens(str(tools))
 

@@ -3,6 +3,7 @@
 FastAPI is an optional extra, so the whole module is skipped when it is absent.
 """
 
+import json
 import threading
 import time
 
@@ -78,6 +79,19 @@ def test_ids_round_trip():
     assert with_url_id({'run_id': 'demo#abc'})['run_id_url'] == 'demo!abc'
 
 
+def test_ids_with_bang_or_percent_round_trip():
+    '''Ids already containing ``!``/``%`` stay injective under the mapping.'''
+    for run_id in ('demo#a!b', 'demo!x', 'a#b', 'we%ird', 'x%23y!z', '!!##'):
+        assert norm_id(url_id(run_id)) == run_id, run_id
+    # The plain form is unchanged for ordinary ids.
+    assert url_id('a#b') == 'a!b'
+    # The escaped form never collides with an ordinary id.
+    assert url_id('a!b') != url_id('a#b')
+    # The same url-level value round-trips after Starlette's percent decode.
+    assert norm_id('!a!b') == 'a!b'
+    assert norm_id('!a#b') == 'a#b'
+
+
 def test_open_mode_health():
     '''Without keys every endpoint is public and health describes the server.'''
     with TestClient(_app()) as client:
@@ -124,6 +138,26 @@ def test_chat_records_cost_fields_and_events():
         tail = client.get(f"/api/runs/{url_id(run_id)}/events?since={events['last_seq']}").json()
         assert tail['items'] == []
 
+        first = client.get(f'/api/runs/{url_id(run_id)}/events?limit=1').json()
+        assert len(first['items']) == 1 and first['has_more'] is True
+        assert first['last_seq'] == first['items'][0]['seq']
+        rest = client.get(
+            f"/api/runs/{url_id(run_id)}/events?since={first['last_seq']}").json()
+        assert rest['items'] and rest['items'][0]['seq'] == first['last_seq'] + 1
+
+
+def test_runs_list_pages_with_offset():
+    '''``/api/runs`` reports ``has_more`` and honours ``offset``.'''
+    with TestClient(_app()) as client:
+        for _ in range(3):
+            assert _finished(client, _start(client))
+        page = client.get('/api/runs?limit=2').json()
+        assert page['total'] == 2 and page['has_more'] is True
+        second = client.get('/api/runs?limit=2&offset=2').json()
+        assert second['total'] >= 1 and second['offset'] == 2
+        assert {row['run_id'] for row in page['items']}.isdisjoint(
+            {row['run_id'] for row in second['items']})
+
 
 def test_unknown_run_is_404():
     '''Unknown run ids are rejected on both read and control routes.'''
@@ -154,6 +188,37 @@ def test_sse_stream_replays_and_finishes():
         assert payloads, lines
         assert any('run:finish' in payload for payload in payloads)
         assert '"status"' in payloads[-1]
+        assert any(line.startswith('id: ') for line in lines), lines
+
+
+def test_sse_resumes_after_last_event_id_and_streams_tokens():
+    '''Token deltas reach the UI and a reconnect resumes from ``Last-Event-ID``.'''
+    app = _app(agent_factory=lambda session: Agent(
+        name=session,
+        llm=FakeLLM([[{'content': 'hi '}, {'content': 'there'},
+                      final('hi there')]]),
+    ))
+    with TestClient(app) as client:
+        run_id = _start(client)
+        assert _finished(client, run_id)
+        events = client.get(f'/api/runs/{url_id(run_id)}/events').json()['items']
+        answers = [item for item in events if item['type'] == 'agent:answer']
+        assert answers, events
+        assert answers[0]['detail'] == 'hi '  # exact whitespace, no collapsing
+        resume_at = int(answers[0]['seq'])
+        lines = []
+        with client.stream(
+                'GET', f'/api/runs/{url_id(run_id)}/events/stream',
+                headers={'Last-Event-ID': str(resume_at)}) as response:
+            for line in response.iter_lines():
+                if not line:
+                    continue
+                lines.append(line)
+                if line.startswith('event: done'):
+                    break
+        payloads = [json.loads(line[6:]) for line in lines if line.startswith('data: ')]
+        assert payloads and all(item['seq'] > resume_at for item in payloads)
+        assert any(item['type'] == 'agent:answer' for item in payloads)
 
 
 def test_stop_control_ends_the_run():
@@ -220,6 +285,63 @@ def test_token_quota_blocks_the_next_run():
         assert second.status_code == 429
         assert 'tokens' in second.json()['detail']
         assert quota.usage('default')['tokens'] == 120
+
+
+def test_concurrent_slots_are_released_after_a_run():
+    '''``max_concurrent`` compares live runs, not runs ever started.'''
+    quota = Quota(max_concurrent=1)
+    with TestClient(_app(quota=quota)) as client:
+        run_id = _start(client)
+        assert _finished(client, run_id)
+        from orchify import orchify_broker
+        orchify_broker.drain_hooks(timeout=5.0)
+        assert wait_until(lambda: quota.snapshot()['active'] == 0, timeout=10.0)
+        assert quota.snapshot()['inflight'] == 0
+        second = client.post('/api/chat', json={'text': 'again'})
+        assert second.status_code == 200, second.text
+
+
+def test_quota_is_checked_before_a_session_is_created():
+    '''A rejected request never touches the session pool.'''
+    quota = Quota(max_tokens=1)
+    quota.charge('other', tokens=10)
+    with TestClient(_app(quota=quota)) as client:
+        rejected = client.post('/api/chat',
+                               json={'text': 'again', 'session_id': 'other'})
+        assert rejected.status_code == 429
+        assert 'tokens' in rejected.json()['detail']
+        assert client.get('/api/health').json()['sessions_created'] == 0
+
+
+def test_run_slots_release_exactly_once():
+    '''Only a bound, live run frees one slot; repeats and unknown ids are safe.'''
+    quota = Quota(max_concurrent=1)
+    assert quota.release('gone') is False
+    quota.acquire('s1', run_id='r1')
+    assert quota.snapshot()['active'] == 1
+    assert quota.release('r1') is True
+    assert quota.snapshot()['active'] == 0
+    assert quota.release('r1') is False
+    # A run that finished before its id was bound consumes no slot and leaves
+    # the already-bound live run untouched.
+    quota.acquire('s1', run_id='live')
+    quota.release('early')
+    quota.acquire('s1', run_id='early')
+    assert quota.snapshot()['active'] == 1
+    quota.release('live')
+    assert quota.snapshot()['active'] == 0
+
+
+def test_record_run_releases_the_slot_and_charges_the_session():
+    '''The terminal event both charges usage and frees the in-flight slot.'''
+    quota = Quota(max_concurrent=1)
+    quota.acquire('s1', run_id='r1')
+    event = _logged('run:finish', run_id='r1', agent_name='s1')
+    event.payload = {'usage': {'prompt_tokens': 7, 'completion_tokens': 3},
+                     'budget': {'usd': 0.25}}
+    quota.record_run(event)
+    assert quota.snapshot()['active'] == 0
+    assert quota.usage('s1') == {'tokens': 10, 'cost': 0.25, 'runs': 1}
 
 
 def test_sessions_endpoint_lists_and_drops():
@@ -319,7 +441,74 @@ def test_event_log_evicts_the_oldest_finished_runs():
     finally:
         log.stop()
 
-    '''Token fragments are dropped, reasoning chunks are merged.'''
+
+def test_event_log_releases_waiters_of_timed_out_streams():
+    '''A timed-out wait does not pin its run against eviction.'''
+    log = EventLog(per_run=5, max_runs=1)
+    try:
+        log._on_event(_logged('run:start', run_id='run-a'))
+        assert log.wait_for('run-a', 1, timeout=0.2) == ([], False)
+        assert log._waiters == {} and log._conds == {}, log.stats()
+        log._on_event(_logged('run:finish', run_id='run-a'))
+        items, done = log.wait_for('run-a', 1, timeout=0.2)
+        assert done is True and items, items
+        assert log.wait_for('run-a', 2, timeout=0.2) == ([], True)
+        log._on_event(_logged('run:start', run_id='run-b'))
+        log._on_event(_logged('run:finish', run_id='run-b'))
+        assert log.since('run-a') == [], log.stats()
+        assert log.since('run-b') != [], log.stats()
+    finally:
+        log.stop()
+
+
+def test_version_and_readiness_probes():
+    '''The ops surface exposes the library version and a readiness summary.'''
+    import orchify
+
+    with TestClient(_app()) as client:
+        version = client.get('/api/version')
+        assert version.status_code == 200
+        body = version.json()
+        assert body['name'] == 'orchify'
+        assert body['version'] == orchify.__version__
+        assert body['api_version'] == '0.1.0'
+
+        ready = client.get('/api/ready')
+        assert ready.status_code == 200
+        body = ready.json()
+        assert body['ok'] is True
+        assert body['checks'] == {'event_log': True, 'broker': True}
+
+
+def test_purge_forgets_a_finished_run():
+    '''``DELETE /api/runs/{id}`` drops the buffer and 404s the second time.'''
+    with TestClient(_app()) as client:
+        run_id = _start(client)
+        assert _finished(client, run_id)
+        target = url_id(run_id)
+        response = client.delete(f'/api/runs/{target}')
+        assert response.status_code == 200
+        assert response.json() == {'deleted': True, 'run_id': target}
+
+        events = client.get(f'/api/runs/{target}/events')
+        assert events.status_code == 200
+        assert events.json()['items'] == []
+        assert events.json()['has_more'] is False
+        assert client.delete(f'/api/runs/{target}').status_code == 404
+
+
+def test_cors_origins_come_from_the_environment(monkeypatch):
+    '''A configured origin receives the CORS response header.'''
+    monkeypatch.setenv('ORCHIFY_CORS_ORIGINS', 'http://ui.local, http://admin.local')
+    with TestClient(_app()) as client:
+        response = client.get('/api/health',
+                              headers={'Origin': 'http://ui.local'})
+        assert response.status_code == 200
+        assert response.headers['access-control-allow-origin'] == 'http://ui.local'
+
+
+def test_event_log_keeps_answer_tokens_and_merges_reason():
+    '''Answer tokens are streamed, reasoning chunks are merged, assemblies dropped.'''
     class _Event:
         def __init__(self, event_type, **kwargs):
             self.event_type = event_type
@@ -338,9 +527,10 @@ def test_event_log_evicts_the_oldest_finished_runs():
         log._on_event(_Event('tool:assembly:step', content='{'))
         log._on_event(_Event('agent:reason:finish'))
         items = log.since('r1')
-        assert [item['type'] for item in items] == ['agent:reason:finish']
-        assert items[0]['detail'] == 'thinking'
-        assert log.dropped == 2
+        assert [item['type'] for item in items] == ['agent:answer', 'agent:reason:finish']
+        assert items[0]['detail'] == 'tok'
+        assert items[1]['detail'] == 'thinking'
+        assert log.dropped == 1
         assert log.finished('r1') is False
     finally:
         log.stop()

@@ -310,10 +310,22 @@ class AnthropicLLM(LLMInterface):
             'anthropic-version': self.version,
             'content-type': 'application/json',
         }
+        extra = dict(extra_data or {})
+        mark_system_cached = bool(extra.pop('prompt_cache', False))
+        # These keys are OpenAI-compatible extensions; the Messages API rejects
+        # unknown top-level fields, so drop them before merging user extras.
+        for openai_only in ('tool_choice', 'parallel_tool_calls', 'prompt_cache_key'):
+            extra.pop(openai_only, None)
         payload = self._build_payload(messages, model, tools, temperature, top_p,
                                       max_tokens, thinking)
-        if extra_data:
-            payload.update(extra_data)
+        if extra:
+            payload.update(extra)
+        if mark_system_cached and payload.get('system'):
+            payload['system'] = [{
+                'type': 'text',
+                'text': str(payload['system']),
+                'cache_control': {'type': 'ephemeral'},
+            }]
 
         total_content = ''
         total_cot_content = ''
@@ -417,9 +429,13 @@ class AnthropicLLM(LLMInterface):
                 detail = event.get('error') or {}
                 raise RuntimeError(f"Anthropic error: {detail.get('type')}: {detail.get('message')}")
 
-        prompt_tokens = int(usage.get('input_tokens') or 0)
+        # Anthropic splits the prompt across three counters: ``input_tokens`` is
+        # the uncached part only, so cached tokens must be added back for the
+        # provider-neutral ``prompt_tokens`` (pricing and quota rely on it).
+        base_input = int(usage.get('input_tokens') or 0)
         cache_hit = int(usage.get('cache_read_input_tokens') or 0)
-        cache_miss = int(usage.get('cache_creation_input_tokens') or 0) or max(0, prompt_tokens - cache_hit)
+        cache_miss = int(usage.get('cache_creation_input_tokens') or 0)
+        prompt_tokens = base_input + cache_hit + cache_miss
         completion_tokens = int(usage.get('output_tokens') or 0)
         yield Response(
             current_chunk=None,
@@ -431,7 +447,7 @@ class AnthropicLLM(LLMInterface):
                 completion_tokens=completion_tokens,
                 prompt_tokens=prompt_tokens,
                 prompt_cache_hit_tokens=cache_hit,
-                prompt_cache_miss_tokens=cache_miss,
+                prompt_cache_miss_tokens=max(0, prompt_tokens - cache_hit),
                 total_tokens=prompt_tokens + completion_tokens,
             ),
             is_final=True,

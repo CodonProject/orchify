@@ -1,17 +1,43 @@
 import json
 import asyncio
+import hashlib
 import os
+import random
 import httpx
 
-from typing import AsyncGenerator, Optional, Literal
+from typing import AsyncGenerator, Any, Optional, Literal
 
 from orchify.llm.base import Chunk, FinalStatus, Response, LLMInterface
 from orchify.env import req_key, req_url, req_model
 from orchify.backend import orchify_web_backend
+from orchify.models import is_reasoning, supports_prompt_cache
 
 
-RETRYABLE_STATUS = {408, 409, 425, 429, 500, 502, 503, 504}
+RETRYABLE_STATUS = {408, 409, 425, 429, 500, 502, 503, 504, 529}
 _MAX_RETRY_DELAY = 30.0
+
+
+def _prompt_cache_key(model: str, messages: list) -> str:
+    '''Derive a stable prompt-cache key from the leading system prompt.
+
+    Args:
+        model (str): Model id, mixed into the hash so two models never share
+            a cache key.
+        messages (list): Chat messages; the first ``system`` message (or the
+            first message when there is none) is hashed.
+
+    Returns:
+        str: A 32-character hexadecimal cache key.
+    '''
+    text = ''
+    for message in messages or []:
+        if str(message.get('role')) == 'system':
+            text = str(message.get('content') or '')
+            break
+    if not text and messages:
+        text = str(messages[0].get('content') or '')
+    digest = hashlib.sha1(f'{model}|{text}'.encode('utf-8')).hexdigest()
+    return digest[:32]
 
 
 def _read_int_env(name: str, default: int) -> int:
@@ -55,6 +81,17 @@ def _retry_delay(attempt: int, exc: Exception) -> float:
                 pass
     backoff = _read_float_env('ORCHIFY_LLM_RETRY_BACKOFF', 0.5)
     return min(backoff * (2 ** attempt), _MAX_RETRY_DELAY)
+
+
+def _jitter(delay: float) -> float:
+    '''Scatter concurrent retries by up to ``ORCHIFY_RETRY_JITTER`` (default 25%).'''
+    if delay <= 0:
+        return delay
+    fraction = min(_read_float_env('ORCHIFY_RETRY_JITTER', 0.25), 1.0)
+    if fraction <= 0:
+        return delay
+    return min(_MAX_RETRY_DELAY,
+               delay * (1.0 - fraction + 2.0 * fraction * random.random()))
 
 
 class OpenAICompat(LLMInterface):
@@ -123,18 +160,29 @@ class OpenAICompat(LLMInterface):
         if tools:
             data['tools'] = tools
 
-        is_openai_reasoning = model.startswith(('o1', 'o3'))
+        is_deepseek = 'api.deepseek.com' in self.base_url or 'deepseek' in model.lower()
+        is_openai_reasoning = is_reasoning(model) and not is_deepseek
         if not is_openai_reasoning:
             data['temperature'] = temperature
             data['top_p'] = top_p
 
         if json_format:
-            data['response_format'] = {'type': 'json_object'}
+            if isinstance(json_format, dict):
+                schema = dict(json_format)
+                name = str(schema.pop('name', '') or 'response')
+                strict = bool(schema.pop('strict', True))
+                if 'schema' in schema and isinstance(schema['schema'], dict):
+                    schema = schema['schema']
+                data['response_format'] = {
+                    'type': 'json_schema',
+                    'json_schema': {'name': name, 'strict': strict, 'schema': schema},
+                }
+            else:
+                data['response_format'] = {'type': 'json_object'}
 
         if max_tokens is not None:
-            data['max_tokens'] = max_tokens
-
-        is_deepseek = 'api.deepseek.com' in self.base_url or 'deepseek' in model.lower()
+            # o1/o3 reject ``max_tokens``; they only accept the newer name.
+            data['max_completion_tokens' if is_openai_reasoning else 'max_tokens'] = max_tokens
 
         if is_openai_reasoning:
             if thinking != 'disabled':
@@ -155,6 +203,11 @@ class OpenAICompat(LLMInterface):
 
         if extra_data:
             data.update(extra_data)
+
+        # ``prompt_cache=True`` asks the adapter to derive a stable cache key from
+        # the system prompt, so repeated prefixes bill at the cache rate.
+        if data.pop('prompt_cache', None) and supports_prompt_cache(model):
+            data.setdefault('prompt_cache_key', _prompt_cache_key(model, messages))
 
         return data
 
@@ -207,7 +260,7 @@ class OpenAICompat(LLMInterface):
                 max_retries = _read_int_env('ORCHIFY_LLM_MAX_RETRIES', 2)
                 if produced or attempt >= max_retries or not _is_retryable(exc):
                     raise
-                delay = _retry_delay(attempt, exc)
+                delay = _jitter(_retry_delay(attempt, exc))
                 attempt += 1
                 if delay > 0:
                     await asyncio.sleep(delay)

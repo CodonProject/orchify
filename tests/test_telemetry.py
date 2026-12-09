@@ -100,6 +100,18 @@ def test_render_is_prometheus_text():
     assert 'orchify_runs_active 2' in text
 
 
+def test_render_emits_one_type_line_per_metric():
+    '''Several label sets for one metric must not repeat the TYPE header.'''
+    metrics = Metrics('orchify')
+    metrics.inc('events_total', 1, type='run:start')
+    metrics.inc('events_total', 2, type='run:finish')
+
+    text = metrics.render()
+    assert text.count('# TYPE orchify_events_total counter') == 1
+    assert 'orchify_events_total{type="run:start"} 1' in text
+    assert 'orchify_events_total{type="run:finish"} 2' in text
+
+
 def test_tool_labels_are_bounded():
     '''Only a bounded number of distinct tool labels are exported.'''
     metrics = Metrics()

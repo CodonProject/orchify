@@ -8,12 +8,14 @@ are transient.
 """
 
 import asyncio
+import os
+import random
 from typing import AsyncGenerator, Callable, Dict, Optional
 
 import httpx
 
-#: HTTP status codes worth retrying: rate limits, timeouts and server errors.
-RETRYABLE_STATUS = frozenset({408, 409, 425, 429, 500, 502, 503, 504})
+#: HTTP status codes worth retrying: rate limits, overload, timeouts and server errors.
+RETRYABLE_STATUS = frozenset({408, 409, 425, 429, 500, 502, 503, 504, 529})
 
 #: Upper bound for one exponential backoff delay, in seconds.
 MAX_RETRY_DELAY = 30.0
@@ -36,19 +38,63 @@ def is_retryable(exc: BaseException) -> bool:
     return False
 
 
-def retry_delay(attempt: int, backoff: float) -> float:
+def retry_after_seconds(exc: BaseException) -> Optional[float]:
+    '''Return the server's ``Retry-After`` hint, in seconds, when present.
+
+    Args:
+        exc (BaseException): The failure raised by the HTTP layer.
+
+    Returns:
+        Optional[float]: Delay hint, or ``None`` when absent/unparseable.
+    '''
+    if not isinstance(exc, httpx.HTTPStatusError):
+        return None
+    response = getattr(exc, 'response', None)
+    if response is None:
+        return None
+    raw = response.headers.get('Retry-After')
+    if not raw:
+        return None
+    try:
+        return max(0.0, float(raw))
+    except (TypeError, ValueError):
+        return None
+
+
+def retry_delay(attempt: int, backoff: float, jitter: float = 0.0,
+                retry_after: Optional[float] = None) -> float:
     '''Exponential backoff for the given zero-based attempt.
 
     Args:
         attempt (int): Zero-based attempt index.
         backoff (float): Base delay in seconds.
+        jitter (float): Scatter factor; ``0`` keeps the delay deterministic.
+        retry_after (Optional[float]): A server ``Retry-After`` hint that wins
+            over the backoff.
 
     Returns:
         float: The delay to sleep, capped at :data:`MAX_RETRY_DELAY`.
     '''
-    if backoff <= 0:
+    if retry_after is not None:
+        delay = max(0.0, retry_after)
+    elif backoff <= 0:
         return 0.0
-    return min(backoff * (2 ** attempt), MAX_RETRY_DELAY)
+    else:
+        delay = backoff * (2 ** attempt)
+    delay = min(delay, MAX_RETRY_DELAY)
+    if jitter > 0 and delay > 0:
+        fraction = min(jitter, 1.0)
+        delay = min(MAX_RETRY_DELAY,
+                    delay * (1.0 - fraction + 2.0 * fraction * random.random()))
+    return delay
+
+
+def _jitter_env() -> float:
+    '''Read ``ORCHIFY_RETRY_JITTER`` (default 25%).'''
+    try:
+        return max(0.0, float(os.environ.get('ORCHIFY_RETRY_JITTER', '0.25') or 0))
+    except (TypeError, ValueError):
+        return 0.25
 
 
 async def stream_sse(
@@ -90,7 +136,8 @@ async def stream_sse(
         except Exception as exc:
             if started or attempt >= max(0, int(max_retries)) or not is_retryable(exc):
                 raise
-            delay = retry_delay(attempt, backoff)
+            delay = retry_delay(attempt, backoff, jitter=_jitter_env(),
+                                retry_after=retry_after_seconds(exc))
             attempt += 1
             if delay:
                 await asyncio.sleep(delay)

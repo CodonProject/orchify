@@ -57,6 +57,17 @@ def test_compact_replaces_old_turns_with_a_recap():
     assert plugin.stats['summarized_messages'] == result.dropped
 
 
+def test_compact_does_not_create_two_user_messages():
+    '''The recap merges into the oldest kept user turn instead of adding one.'''
+    plugin = _plugin()
+    result = plugin.compact(_conversation())
+    roles = [message.get('role') for message in result.messages]
+
+    assert 'user' in roles
+    for first, second in zip(roles, roles[1:]):
+        assert not (first == 'user' and second == 'user'), roles
+
+
 def test_compact_keeps_a_tool_call_with_its_result():
     '''The recap never separates an assistant tool call from its tool result.'''
     plugin = _plugin()

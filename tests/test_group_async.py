@@ -114,6 +114,56 @@ def test_group_arun_tallies_votes():
     assert end.payload['agent_run_ids'] == list(group.last_run_ids)
 
 
+def test_group_arun_flags_a_tie_and_an_abstention():
+    '''A tie is reported as such and an all-empty ballot still emits a vote.'''
+
+    tied = _group('tie-vote', _agent('t-1', 'Yes'), _agent('t-2', '  No '),
+                  mode='voting')
+    asyncio.run(tied.arun('pick one', timeout=8))
+    vote = tied.broker.get_events_by_type('vote')[-1]
+    assert vote.payload['tie'] is True
+    assert vote.payload['winner'] == 't-1'
+    assert tied.last_winner == 't-1'
+
+    blank = _group('blank-vote', _agent('b-1', ''), _agent('b-2', '   '), mode='voting')
+    asyncio.run(blank.arun('pick one', timeout=8))
+    vote = blank.broker.get_events_by_type('vote')[-1]
+    assert vote.payload['abstain'] is True
+    assert vote.payload['winner'] is None
+    end = blank.broker.get_events_by_type('end')[-1]
+    assert end.payload['winner'] is None and end.payload['answer'] == ''
+
+
+def test_group_arun_partial_votes_are_flagged():
+    '''A vote deadline that expires before every member settles says so.'''
+
+    group = _group('slow-vote', _agent('s-1', 'Yes'), _agent('s-2', 'No', delay=2.0),
+                   mode='voting', vote_timeout=0.5)
+    group.run('pick one')
+    vote = group.broker.get_events_by_type('vote')[-1]
+    assert vote.payload['complete'] is False
+    for agent in group.agent_sequence:
+        agent.cancel()
+    wait_until(lambda: not any(agent.is_running() for agent in group.agent_sequence),
+               timeout=10)
+
+
+def test_group_arun_competition_picks_the_fastest_member():
+    '''arun() in competition mode selects the member that finished first.'''
+
+    fast = _agent('fast', 'fast answer')
+    slow = _agent('slow', 'slow answer', delay=0.5)
+    group = _group('race-async', fast, slow, mode='competition')
+    run_id = asyncio.run(group.arun('race', timeout=8))
+    assert run_id.startswith('race-async#')
+    competition = group.broker.get_events_by_type('competition')[-1]
+    assert competition.payload['winner'] == 'fast'
+    assert group.last_winner == 'fast'
+    assert group.last_answer == 'fast answer'
+    end = group.broker.get_events_by_type('end')[-1]
+    assert end.payload['winner'] == 'fast'
+
+
 def test_group_arun_on_the_orchestrator_loop_thread():
     '''arun() completes on the loop thread itself, without consuming a worker.'''
 

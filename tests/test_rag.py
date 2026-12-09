@@ -69,7 +69,8 @@ def test_vector_index_ranks_the_relevant_document_first():
     assert hits[0].document.metadata['source'] == 'refunds.md'
     assert hits[0].score > hits[-1].score
     assert index.search('') == []
-    assert index.search('refund', k=0)[0].document.metadata['source'] == 'refunds.md'
+    assert index.search('refund', k=0) == []
+    assert index.search('refund', k=-2) == []
 
 
 def test_vector_index_save_and_load_round_trip():
@@ -87,6 +88,24 @@ def test_vector_index_save_and_load_round_trip():
         assert before == after
         assert before[0]['metadata']['source'] == 'api.md'
         assert loaded.snapshot()['documents'] == 4
+    finally:
+        _drop(directory)
+
+
+def test_vector_index_round_trip_tolerates_a_leading_blank_line():
+    '''A file whose first line is blank still treats the header as a header.'''
+    directory = _directory()
+    try:
+        index = _corpus()
+        path = os.path.join(directory, 'index.jsonl')
+        index.save(path)
+        with open(path, 'r', encoding='utf-8') as handle:
+            body = handle.read()
+        with open(path, 'w', encoding='utf-8') as handle:
+            handle.write('\n' + body)
+        loaded = VectorIndex.load(path, HashingEmbeddings(256))
+        assert len(loaded) == 4
+        assert loaded.documents[0].metadata['source'] == 'refunds.md'
     finally:
         _drop(directory)
 

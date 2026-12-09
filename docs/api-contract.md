@@ -67,6 +67,8 @@ key 从 `create_app(api_keys=[...])` 或环境变量 `ORCHIFY_API_KEYS`（逗号
 超限返回 429，`detail` 说明是全局满、会话 run 数超限、token 超限还是费用超限。
 token / 费用额度由 `run:finish` 事件的 usage 累加（后台 hook），所以流式 run 同样
 计入；`GET /api/health` 的 `quota.usage` 给出每个会话已用的 run 数、token 与美元。
+并发槽位在 `run:finish` 时释放（同一 run 只释放一次），`quota.active` 是当前占用，
+`quota.inflight` 是已绑定 run_id 的在途 run 数。
 
 ## 2. 端点
 
@@ -84,7 +86,8 @@ token / 费用额度由 `run:finish` 事件的 usage 累加（后台 hook），�
   "sessions_created": 5,
   "events": {"runs_tracked": 3, "runs_finished": 1, "events_kept": 41, "events_dropped": 120,
              "runs_dropped": 0},
-  "quota": {"active": 0, "max_concurrent": 4, "max_per_window": 60, "window": 60.0, "sessions": {}},
+  "quota": {"active": 0, "inflight": 0, "max_concurrent": 4, "max_per_window": 60,
+            "window": 60.0, "sessions": {}},
   "orchify": {"enabled": true, "counts": {"runs": 1}, "totals": {}, "hooks": {}}
 }
 ```
@@ -98,6 +101,26 @@ token / 费用额度由 `run:finish` 事件的 usage 累加（后台 hook），�
   淘汰的最旧已完成 run 数——正在被 SSE 订阅的 run 不会被淘汰
 - `quota`：配额实时占用
 - `orchify`：`orchify.api.status()` 原样返回，含运行计数、用量汇总、hook 数
+
+`events_dropped` 仍只统计被过滤的 token 级碎片（`tool:assembly:*`）；`agent:answer`
+不再计入丢弃，而是作为 `text` 事件保留（见事件缓存章节）。
+
+### GET /api/version
+
+进程版本探测（免鉴权之外的公开数据接口，与 `/api/health` 相同鉴权策略）：
+
+```json
+{"name": "orchify", "version": "0.0.2", "api_version": "0.1.0", "model": "deepseek-chat"}
+```
+
+### GET /api/ready
+
+就绪探测：事件日志已挂载到 broker、broker 线程存活即 `ok=true`。始终返回 200，
+排查方按 `ok` / `checks` 判断（二者均为 boolean）。
+
+```json
+{"ok": true, "checks": {"event_log": true, "broker": true}, "model": "deepseek-chat"}
+```
 
 ### POST /api/chat
 
@@ -143,11 +166,14 @@ token / 费用额度由 `run:finish` 事件的 usage 累加（后台 hook），�
 运行列表，新的在前。合并了 orchify 的两个视图：`api.runs()`（活跃）与
 `api.history()`（已结束）。
 
-查询参数：`status`（可选，按状态过滤）、`limit`（默认 20，夹在 1–100）。
+查询参数：`status`（可选，按状态过滤）、`limit`（默认 20，夹在 1–100）、
+`offset`（默认 0，跳过最新的 N 条）。
 
 ```json
-{"total": 3, "active": 1, "items": [{"run_id": "u42#a1b2c3d4", "run_id_url": "u42!a1b2c3d4", "status": "running", "...": "..."}]}
+{"total": 3, "active": 1, "offset": 0, "has_more": false, "items": [{"run_id": "u42#a1b2c3d4", "run_id_url": "u42!a1b2c3d4", "status": "running", "...": "..."}]}
 ```
+
+`has_more` 为 true 时把 `offset += len(items)` 继续翻页。
 
 `items` 的每条是 orchify 运行记录，常见字段：`run_id`、`status`、`started_at`、
 `finished_at`、`answer`、`step`、`usage`、`budget`，以及成本可见性字段：
@@ -168,12 +194,21 @@ $0.0042"）。
 - 200：运行记录（额外带 `run_id_url`）
 - 404：没有这个运行
 
+### DELETE /api/runs/{run_id}
+
+删除一个运行在事件缓存里的全部记录（清理演示数据/隐私数据用），不影响持久化
+store 里的历史。
+
+→ `{"deleted": true, "run_id": "u42!a1b2c3d4"}`（返回 URL 安全形式的 id）；
+404 表示缓存里没有。
+
 ### GET /api/runs/{run_id}/events?since=0
 
-增量拉取执行事件，前端轮询用。
+增量拉取执行事件，前端轮询用。可选 `limit`（默认 0 = 全部，上限 5000）控制单页
+条数；截断时 `has_more` 为 true，用返回的 `last_seq` 继续拉下一页。
 
 ```json
-{"run_id": "u42#a1b2c3d4", "items": [], "last_seq": 12, "finished": false}
+{"run_id": "u42#a1b2c3d4", "items": [], "last_seq": 12, "has_more": false, "finished": false}
 ```
 
 - 传回上次的 `last_seq` 作为 `since`，只拿到更新的部分
@@ -189,14 +224,16 @@ $0.0042"）。
 | `seq` | 全局自增序号，单调递增，作为游标 |
 | `run_id` | 原始 run_id（非 URL 形式） |
 | `type` | orchify 原始事件类型，如 `run:finish` |
-| `kind` | 归一化分类：`status` / `tool` / `reason` / `approval` / `budget` / `error` |
+| `kind` | 归一化分类：`status` / `text` / `tool` / `reason` / `approval` / `budget` / `error` |
 | `step` | 轮次序号，可能为 `null` |
 | `ts` | 事件时间（Unix 秒） |
 | `detail` | 一句话摘要，可能缺省 |
 
-`type` → `kind` 的映射见 `orchify/server.py` 里的 `KEEP_TYPES`。被刻意丢弃的
-事件：`agent:answer`、`agent:reason:step`、`tool:assembly:*`（token 级碎片；
-推理碎片会合并进 `agent:reason:finish` 那一条的 `detail`，完整答案看 `run:finish`）。
+`type` → `kind` 的映射见 `orchify/server.py` 里的 `KEEP_TYPES`。`agent:answer`
+是 token 级文本增量（`kind=text`，`detail` 保留精确空白，适合打字机效果）；它
+与 `agent:reason:step`、`tool:assembly:*` 不同，**不再被丢弃**，完整答案仍以
+`run:finish` 的 `answer` 为准。只丢弃 `tool:assembly:*` 这类纯传输碎片，推理
+碎片会合并进 `agent:reason:finish` 那一条的 `detail`。
 
 ### GET /api/runs/{run_id}/events/stream?since=0
 
@@ -205,22 +242,30 @@ $0.0042"）。
 ```
 : connected
 
+id: 1
 data: {"seq": 1, "run_id": "u42#a1b2c3d4", "type": "run:start", "kind": "status", "step": null, "ts": 1735660800.1, "detail": "帮我查一下 ..."}
 
 : keep-alive
 
-data: {"seq": 2, "type": "tool:call:start", "kind": "tool", "detail": "arxiv_search {\"query\": \"...\"}", "...": "..."}
+id: 2
+data: {"seq": 2, "type": "agent:answer", "kind": "text", "detail": "我先"}
+
+id: 3
+data: {"seq": 3, "type": "tool:call:start", "kind": "tool", "detail": "arxiv_search {\"query\": \"...\"}", "...": "..."}
 
 event: done
 data: {"run_id": "u42#a1b2c3d4", "status": "done", "tokens": 1520, "cost_usd": 0.0042}
 ```
 
-- 每个事件一帧 `data: <json>`，字段与轮询接口的 `items` 完全一致
+- 每个事件一帧 `id: <seq>` + `data: <json>`，字段与轮询接口的 `items` 完全一致；
+  `agent:answer`（`kind=text`）是 token 级增量，按 `detail` 原样拼接即可打字机渲染
 - 空闲时发 `: keep-alive` 注释帧，防止中间层掐连接
 - 收到 `event: done` 即结束，`data` 里带最终 `status` / `tokens` / `cost_usd`
 - `event: error` 表示 run_id 未知；`event: timeout` 表示空闲超过
   `ORCHIFY_SSE_TIMEOUT`（默认 1800 秒）
-- 断线后带上最后的 `since` 重连即可补齐，前端不需要自己维护游标逻辑之外的缓冲
+- 断线重连既可用 `?since=<last_seq>`，也可让浏览器带 `Last-Event-ID` 请求头
+  （与本帧的 `id:` 同值，服务端取二者较大者续传）
+- 请求经 `fetch` 时可显式带 `Last-Event-ID: <最后收到的 id>`，与 `since` 等价
 
 浏览器侧：
 
@@ -331,7 +376,8 @@ orchify_run_duration_seconds_count 2
 
 1. `POST /api/chat` 拿到 `run_id_url`
 2. `new EventSource('/api/runs/<run_id_url>/events/stream')`，逐条 `data:` 渲染：
-   `status` 进时间线、`tool` 进步骤卡片、`reason` 折叠展示、`error` 高亮
+   `status` 进时间线、`text`（`agent:answer`，token 级）拼打字机、`tool` 进步骤
+   卡片、`reason` 折叠展示、`error` 高亮；重连可用原生 `Last-Event-ID` 或 `?since=`
 3. 收到 `run:approval:required` 时拉 `GET /api/approvals?run_id=...`，展示 `args`
    后走 approve / reject / answer
 4. 收到 `event: done` 时用帧里的 `status` / `tokens` / `cost_usd` 收尾，关闭连接
@@ -357,7 +403,13 @@ orchify_run_duration_seconds_count 2
 | 持久化 | `orchify.persistence.EventStore` 落事件、`CheckpointStore` 落步检查点，重启后可 `resume()`；`ORCHIFY_RUN_STORE` 让多副本共享 run 历史 |
 | 启动 | `orchify serve --setup setup.py`（或仓库自带的 `Dockerfile`） |
 | 反向代理 | SSE 需要关闭响应缓冲（nginx: `proxy_buffering off`；本服务已发 `X-Accel-Buffering: no`） |
-| 健康检查 | `GET /api/health`（唯一免鉴权的数据接口） |
+| 健康检查 | `GET /api/health`、`GET /api/version`、`GET /api/ready`（这三个免鉴权） |
+| CORS | 设 `ORCHIFY_CORS_ORIGINS=https://app.example.com,https://admin.example.com`（逗号分隔） |
+| Webhook | 设 `ORCHIFY_WEBHOOK_URL`（可选 `ORCHIFY_WEBHOOK_SECRET`，随请求头 `X-Webhook-Secret` 发送）；每次 `run:finish`/`agent:abort` POST 一次，失败只记 debug 日志、不影响运行 |
+| 重试 | 429/5xx 自动退避重试，`ORCHIFY_RETRY_JITTER`（默认 0.25）给延迟加抖动，尊重 `Retry-After`；529 也视为可重试 |
+| 工具缓存 | 同参数并发工具调用只执行一次；`ORCHIFY_TOOL_CACHE_WAIT`（默认 300 秒，0 = 无限）限制等待 |
+| 工具策略 | `ORCHIFY_TOOL_POLICY` 写策略；`ORCHIFY_TOOL_POLICY_STRICT=1` 时非法条目直接启动失败，否则告警后跳过 |
+| HTTP 连接池 | `ORCHIFY_HTTP_MAX_CONNECTIONS` / `ORCHIFY_HTTP_MAX_KEEPALIVE`（默认 100 / 20） |
 
 ## 5. 与内核的对象对应
 

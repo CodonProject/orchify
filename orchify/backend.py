@@ -26,6 +26,23 @@ def _read_http_timeout():
     return httpx.Timeout(seconds)
 
 
+def _read_int_env(name: str, default: int, minimum: int = 1) -> int:
+    '''Read a positive integer environment variable.'''
+    try:
+        value = int(os.getenv(name, '') or default)
+    except (TypeError, ValueError):
+        return default
+    return max(minimum, value)
+
+
+def _read_http_limits() -> httpx.Limits:
+    '''Connection-pool limits; concurrent runs would otherwise share 100 sockets.'''
+    max_connections = _read_int_env('ORCHIFY_HTTP_MAX_CONNECTIONS', 100)
+    keepalive = min(max_connections, _read_int_env('ORCHIFY_HTTP_MAX_KEEPALIVE', 20, 0))
+    return httpx.Limits(max_connections=max_connections,
+                        max_keepalive_connections=keepalive)
+
+
 class WebBackend:
     '''Web backend owning an asyncio event loop on a background thread.
 
@@ -49,7 +66,7 @@ class WebBackend:
     def _run_loop(self) -> None:
         '''Run the private event loop until ``shutdown()`` stops it.'''
         asyncio.set_event_loop(self._loop)
-        self._client = httpx.AsyncClient(timeout=self.timeout)
+        self._client = httpx.AsyncClient(timeout=self.timeout, limits=_read_http_limits())
         try:
             self._loop.run_forever()
         finally:
@@ -164,7 +181,13 @@ class WebBackend:
         future = asyncio.run_coroutine_threadsafe(
             self.post_json_async(url, headers, json_data), self._loop
         )
-        return future.result(timeout=timeout)
+        try:
+            return future.result(timeout=timeout)
+        except TimeoutError:
+            # Do not abandon the request: cancel it so it cannot keep running
+            # (and holding a socket) long after the caller gave up.
+            future.cancel()
+            raise
 
 
 orchify_web_backend = WebBackend()

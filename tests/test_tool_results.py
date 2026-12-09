@@ -111,6 +111,36 @@ def test_truncation_is_reported_in_the_event_payload():
         _drop(directory)
 
 
+def test_a_truncated_tool_reports_one_finish_event():
+    '''Head and truncation markers share a single tool:call:finish event.'''
+    from orchify import orchify_broker
+
+    directory = _directory()
+    try:
+        events = []
+
+        def keep(event):
+            '''Record every finish event.'''
+            if getattr(event, 'event_type', '') == 'tool:call:finish':
+                events.append(event)
+
+        binding = orchify_broker.register_hook('tool:call:finish', keep)
+        try:
+            agent = _agent(tool_result_limit=50, tool_result_dir=directory)
+            assert agent.ask('read it', max_steps=2) == 'done'
+        finally:
+            orchify_broker.remove_binding(binding)
+
+        assert len(events) == 1, [event.payload for event in events]
+        payload = events[0].payload
+        assert payload['truncated'] is True
+        assert payload['original_chars'] == len(_LONG)
+        assert os.path.exists(payload['path'])
+        assert 'truncated' in payload['result']
+    finally:
+        _drop(directory)
+
+
 def test_results_are_untouched_by_default():
     '''Without a limit the tool message is the exact tool output.'''
     agent = _agent()

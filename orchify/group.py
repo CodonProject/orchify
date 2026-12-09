@@ -508,8 +508,12 @@ class Group:
         run_id = self._start_run(user_input, run_id=run_id, **kwargs)
         failed: Optional[BaseException] = None
         try:
-            if self.mode == 'voting' and self._can_block_for_votes():
-                self._wait_for_votes()
+            if self.mode in ('voting', 'competition') and self._can_block_for_votes():
+                complete = self._wait_for_members()
+                if self.mode == 'voting':
+                    self._collect_votes(complete=complete)
+                else:
+                    self._collect_competition()
         except BaseException as exc:
             failed = exc
         self._finish_run(run_id, failed)
@@ -816,7 +820,9 @@ class Group:
                     timeout=timeout,
                 )
             if self.mode == 'voting':
-                self._collect_votes()
+                self._collect_votes(complete=True)
+            elif self.mode == 'competition':
+                self._collect_competition()
         except BaseException as exc:
             failed = exc
         self._finish_run(run_id, failed)
@@ -858,8 +864,13 @@ class Group:
             return False
         return not on_loop_thread()
 
-    def _collect_votes(self) -> None:
-        '''Tally the members' answers after waiting for them (voting mode).'''
+    def _collect_votes(self, complete: bool = True) -> None:
+        '''Tally the members' answers after waiting for them (voting mode).
+
+        Args:
+            complete (bool): False when the vote deadline expired before every
+                member settled; the tally is then partial and flagged as such.
+        '''
         votes: List[Vote] = []
         counts: Dict[str, int] = {}
         for agent in self.agent_sequence:
@@ -873,9 +884,18 @@ class Group:
         self.last_winner = None
         self.last_answer = ''
         if not counts:
+            self._emit('vote', {
+                'winner': None,
+                'answer': '',
+                'votes': [{'agent_name': v.agent_name, 'vote': v.vote} for v in votes],
+                'abstain': True,
+                'complete': complete,
+            })
             return
 
-        winner_key = max(counts, key=lambda k: counts[k])
+        top = max(counts.values())
+        tied = [key for key, count in counts.items() if count == top]
+        winner_key = tied[0]
         for vote in votes:
             if self._normalize_vote(vote.vote) == winner_key:
                 self.last_winner = vote.agent_name
@@ -885,26 +905,60 @@ class Group:
             'winner': self.last_winner,
             'answer': self.last_answer,
             'votes': [{'agent_name': v.agent_name, 'vote': v.vote} for v in votes],
+            # A tie is resolved by member order; callers can see it instead of
+            # mistaking the first-inserted answer for a majority.
+            'tie': len(tied) > 1,
+            'tied_votes': len(tied) > 1,
+            'complete': complete,
         })
 
-    def _wait_for_votes(self) -> None:
-        '''Block this thread until the voting members settle, then tally them.
+    def _collect_competition(self) -> None:
+        '''Pick the member whose run finished first (competition mode).'''
+        fastest_name = ''
+        fastest_answer = ''
+        fastest_ts: Optional[float] = None
+        for agent, member_run_id in zip(self.agent_sequence, self.last_run_ids):
+            record = orchify_broker.run_outcome(member_run_id)
+            if record is None:
+                continue
+            finished_at = record.get('created_at')
+            if finished_at is None:
+                continue
+            if fastest_ts is None or float(finished_at) < fastest_ts:
+                fastest_ts = float(finished_at)
+                fastest_name = agent.name
+                fastest_answer = str((record.get('payload') or {}).get('answer')
+                                     or getattr(agent, 'last_answer', '') or '')
+        if not fastest_name:
+            return
+        self.last_winner = fastest_name
+        self.last_answer = fastest_answer
+        self._emit('competition', {'winner': fastest_name, 'answer': fastest_answer})
+
+    def _wait_for_members(self) -> bool:
+        '''Block this thread until the voting/competition members settle.
 
         Only called from the synchronous ``run()`` and only on a thread that is
         allowed to block; ``vote_timeout`` bounds the wait.
+
+        Returns:
+            bool: True when every member finished, False when the deadline
+            expired first (the tally is then partial).
         '''
         deadline = time.monotonic() + float(self.vote_timeout or 0)
+        complete = True
         for member_run_id in list(self.last_run_ids):
             remaining = deadline - time.monotonic()
             if remaining <= 0 or not orchify_broker.wait_run(member_run_id, timeout=remaining):
+                complete = False
                 break
-        self._collect_votes()
+        return complete
 
     def _run_voting(self, user_input: str, **kwargs) -> str:
         '''Start every member of a voting group without waiting for them.
 
-        The votes are tallied by ``_wait_for_votes`` (synchronous ``run()``) or by
-        ``arun()`` after it awaited the members.
+        The votes are tallied by ``_wait_for_members`` + ``_collect_votes``
+        (synchronous ``run()``) or by ``arun()`` after it awaited the members.
         '''
         self._emit('step', {'action': 'Starting voting execution'})
 

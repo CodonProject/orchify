@@ -135,7 +135,7 @@ class CostPlugin(Plugin):
         for key, value in usage.items():
             self.total_tokens[key] += value
         if self.emit_events:
-            self.event('cost:step', payload=record)
+            self.broker.emit(self.event('cost:step', payload=record, run_id=run_id))
         self._check_caps(run_id, record)
 
     @Plugin.hook('run:finish')
@@ -155,7 +155,7 @@ class CostPlugin(Plugin):
         summary.update({'run_id': run_id, 'status': status, 'ts': time.time()})
         self.run_costs[run_id] = summary
         if self.emit_events:
-            self.event('cost:run', payload=summary)
+            self.broker.emit(self.event('cost:run', payload=summary, run_id=run_id))
         self.log(f'run {run_id} cost ${summary.get("usd", 0.0):.6f} '
                  f'({summary.get("prompt_tokens", 0)} prompt / {summary.get("completion_tokens", 0)} completion)')
 
@@ -286,24 +286,48 @@ class CostPlugin(Plugin):
         if self.max_run_cost is not None and run_id and run_id not in self._stopped:
             totals = self.run_costs.get(run_id) or {}
             spend = float(totals.get('usd') or 0.0)
-            if spend > self.max_run_cost:
+            if spend >= self.max_run_cost:
                 self._stopped.add(run_id)
                 reason = (f'run cost ${spend:.6f} exceeded max_run_cost ${self.max_run_cost:.6f}')
                 self.feedback('control:stop', run_id=run_id, payload={'reason': reason})
                 if self.emit_events:
-                    self.event('cost:budget', payload={'run_id': run_id, 'scope': 'run',
-                                                      'spend': spend, 'limit': self.max_run_cost,
-                                                      'reason': reason})
-        if self.max_total_cost is not None and self.total_usd > self.max_total_cost:
+                    self.broker.emit(self.event('cost:budget', payload={
+                        'run_id': run_id, 'scope': 'run',
+                        'spend': spend, 'limit': self.max_run_cost,
+                        'reason': reason}, run_id=run_id))
+        if self.max_total_cost is not None and self.total_usd >= self.max_total_cost:
             if 'global' not in self._stopped:
                 self._stopped.add('global')
                 reason = (f'total cost ${self.total_usd:.6f} exceeded max_total_cost '
                           f'${self.max_total_cost:.6f}')
+                if run_id:
+                    self.feedback('control:stop', run_id=run_id, payload={'reason': reason})
                 if self.emit_events:
-                    self.event('cost:budget', payload={'run_id': run_id, 'scope': 'global',
-                                                      'spend': self.total_usd,
-                                                      'limit': self.max_total_cost,
-                                                      'reason': reason})
+                    self.broker.emit(self.event('cost:budget', payload={
+                        'run_id': run_id, 'scope': 'global',
+                        'spend': self.total_usd, 'limit': self.max_total_cost,
+                        'reason': reason}, run_id=run_id))
+            elif run_id and run_id not in self._stopped:
+                # The global cap was already crossed by an earlier run: stop every
+                # run that starts afterwards as well.
+                self._stopped.add(run_id)
+                self.feedback('control:stop', run_id=run_id,
+                              payload={'reason': 'total cost limit already exceeded'})
+
+    @Plugin.hook('run:start')
+    def on_run_start(self, event) -> None:
+        '''Refuse new runs once the global spend cap is already crossed.
+
+        Args:
+            event (AgentEvent): The ``run:start`` event of the new run.
+        '''
+        if self.max_total_cost is None or self.total_usd < self.max_total_cost:
+            return
+        run_id = getattr(event, 'run_id', '') or ''
+        if run_id:
+            self._stopped.add(run_id)
+            self.feedback('control:stop', run_id=run_id,
+                          payload={'reason': 'total cost limit already exceeded'})
 
 
 def _num(value: Any) -> int:

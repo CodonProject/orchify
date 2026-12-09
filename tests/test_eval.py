@@ -141,6 +141,26 @@ def test_run_dataset_validates_its_inputs():
         run_dataset([Case(input='q')])
     with pytest.raises(EvalError, match='unknown scorer'):
         run_dataset([Case(input='q')], agent=_agent('x'), scorer='nope')
+    with pytest.raises(EvalError, match='agent_factory'):
+        run_dataset([Case(input='q')], agent=_agent('x'), workers=2)
+
+
+def test_run_dataset_runs_cases_in_parallel():
+    '''``workers`` evaluates independent cases concurrently per factory.'''
+    import threading
+
+    seen = set()
+    seen_lock = threading.Lock()
+
+    def factory(case):
+        with seen_lock:
+            seen.add(case.input)
+        return _agent('answer: ' + str(case.expected))
+
+    cases = [Case(input=f'q{i}', expected=str(i)) for i in range(6)]
+    report = run_dataset(cases, agent_factory=factory, workers=3)
+    assert len(report) == 6 and report.passed == 6
+    assert seen == {case.input for case in cases}
 
 
 def test_report_saves_every_case():

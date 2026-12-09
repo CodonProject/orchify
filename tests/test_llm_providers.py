@@ -107,6 +107,25 @@ def test_retry_helpers_classify_and_back_off():
     assert retry_delay(0, 0.0) == 0.0
 
 
+def test_retry_honours_overload_and_retry_after():
+    '''529 is transient and a Retry-After hint beats the backoff.'''
+    from orchify.llm.retry import RETRYABLE_STATUS, retry_after_seconds
+
+    request = httpx.Request('POST', 'https://example.test/v1/messages')
+    overloaded = httpx.HTTPStatusError(
+        'boom', request=request, response=httpx.Response(529, request=request))
+    assert 529 in RETRYABLE_STATUS
+    assert is_retryable(overloaded) is True
+    hinted = httpx.HTTPStatusError(
+        'boom', request=request,
+        response=httpx.Response(503, request=request, headers={'Retry-After': '1.5'}))
+    assert retry_after_seconds(hinted) == 1.5
+    assert retry_after_seconds(overloaded) is None
+    assert retry_delay(0, 0.5, retry_after=1.5) == 1.5
+    scattered = [retry_delay(1, 0.5, jitter=0.5) for _ in range(20)]
+    assert all(0.5 <= value <= 1.5 for value in scattered), scattered
+
+
 # --------------------------------------------------------------------------- #
 # Anthropic
 # --------------------------------------------------------------------------- #
@@ -160,10 +179,12 @@ def test_anthropic_stream_translates_text_usage_and_finish_reason(monkeypatch):
     final_status = responses[-1].final_status
     assert final_status.content == 'Hello'
     assert final_status.finish_reason == 'stop'
-    assert final_status.prompt_tokens == 12
+    # ``input_tokens`` only covers the uncached remainder; cache reads are
+    # separate and must be added back to the prompt total.
+    assert final_status.prompt_tokens == 17
     assert final_status.completion_tokens == 3
     assert final_status.prompt_cache_hit_tokens == 5
-    assert final_status.prompt_cache_miss_tokens == 7
+    assert final_status.prompt_cache_miss_tokens == 12
 
 
 def test_anthropic_stream_assembles_tool_use_arguments(monkeypatch):
@@ -428,7 +449,10 @@ def test_fallback_skips_a_provider_without_credentials():
     assert _ask(llm) == 'served'
     assert len(keyless.calls) == 0
     assert llm.snapshot()['attempts'] == 1
-    assert llm.snapshot()['cooldown_left'][0] == float('inf')
+    # A missing key parks the provider on a bounded cooldown, not forever: a
+    # key injected later in the process can serve again without a restart.
+    cooldown = llm.snapshot()['cooldown_left'][0]
+    assert 0 < cooldown < float('inf')
 
 
 def test_fallback_reports_when_nobody_can_answer():
@@ -450,5 +474,46 @@ def test_fallback_reset_clears_cooldowns():
     llm.reset()
     assert llm.snapshot()['cooldown_left'][0] == 0.0
     assert _ask(llm) == 'ok again'
+
+
+def test_anthropic_marks_the_system_prompt_cacheable(monkeypatch):
+    seen = patch_stream(monkeypatch, anthropic_lines([
+        {'type': 'message_start', 'message': {'usage': {'input_tokens': 3}}},
+        {'type': 'message_delta', 'delta': {'stop_reason': 'end_turn'},
+         'usage': {'output_tokens': 1}},
+        {'type': 'message_stop'},
+    ]))
+    llm = AnthropicLLM(api_key='sk-test')
+    collect(llm, messages=[{'role': 'system', 'content': 'You are terse.'},
+                            {'role': 'user', 'content': 'hi'}],
+            extra_data={'prompt_cache': True, 'tool_choice': 'required',
+                        'parallel_tool_calls': True, 'prompt_cache_key': 'x'})
+
+    payload = seen[0]['payload']
+    assert payload['system'] == [{
+        'type': 'text',
+        'text': 'You are terse.',
+        'cache_control': {'type': 'ephemeral'},
+    }]
+    # OpenAI-compatible fields must not leak into the Messages API body.
+    for key in ('tool_choice', 'parallel_tool_calls', 'prompt_cache_key',
+                'prompt_cache'):
+        assert key not in payload
+
+
+def test_gemini_ignores_openai_only_request_fields(monkeypatch):
+    seen = patch_stream(monkeypatch, gemini_lines([
+        {'candidates': [{'content': {'parts': [{'text': 'Hi'}], 'role': 'model'},
+                         'finishReason': 'STOP'}]},
+    ]))
+    llm = GeminiLLM(api_key='gm-test')
+    collect(llm, messages=[{'role': 'user', 'content': 'hi'}],
+            extra_data={'tool_choice': 'required', 'parallel_tool_calls': False,
+                        'prompt_cache': True, 'prompt_cache_key': 'k'})
+
+    payload = seen[0]['payload']
+    for key in ('tool_choice', 'parallel_tool_calls', 'prompt_cache',
+                'prompt_cache_key'):
+        assert key not in payload
 
 

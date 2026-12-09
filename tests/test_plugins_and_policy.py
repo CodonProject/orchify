@@ -146,9 +146,32 @@ def test_cost_plugin_caps_a_run():
         finally:
             rec.close()
         assert run_id in plugin._stopped
-        assert rec.of('cost:budget') or True
-        events = [e for e in plugin.records]
-        assert events, plugin.records
+        assert rec.of('cost:budget'), 'the cap must announce itself with cost:budget'
+        assert event.payload['stopped'] is True
+        assert event.payload['total_steps'] == 1
+        assert len(plugin.records) == 1, plugin.records
+    finally:
+        _cleanup('cost')
+
+
+def test_cost_plugin_global_cap_stops_new_runs():
+    '''Once the total spend cap is crossed no new run may start.'''
+    plugin = CostPlugin(max_total_cost=-1.0)
+    orchify_plugins.register(plugin)
+    try:
+        agent = Agent(name='global-cap-agent', model='deepseek-chat',
+                      llm=FakeLLM([[final_usage('a', {'prompt_tokens': 10})]]),
+                      plugins=['cost'])
+        orchify_plugins.attach('cost', agent)
+        rec = Recorder()
+        try:
+            agent.run('go', max_steps=3)
+            event = wait_finish(rec)
+        finally:
+            rec.close()
+        assert event.payload['stopped'] is True
+        assert len(plugin.records) == 0, 'the stopped run must not call the LLM'
+        assert event.run_id in plugin._stopped
     finally:
         _cleanup('cost')
 

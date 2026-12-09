@@ -349,21 +349,52 @@ class Metrics:
             sum_items = sorted(self.sums.items())
             count_items = dict(self.counts)
 
-        for (name, labels), value in counter_items:
+        # Prometheus rejects a second ``# TYPE`` line for the same metric name, so
+        # ``# TYPE`` is emitted once per name and the samples follow in groups.
+        for name, items in _group_by_name(counter_items):
             full = f'{self.prefix}_{name}'
             lines.append(f'# TYPE {full} counter')
-            lines.append(f'{full}{_render_labels(labels)} {_render_value(value)}')
-        for (name, labels), value in gauge_items:
+            for (_, labels), value in items:
+                lines.append(f'{full}{_render_labels(labels)} {_render_value(value)}')
+        for name, items in _group_by_name(gauge_items):
             full = f'{self.prefix}_{name}'
             lines.append(f'# TYPE {full} gauge')
-            lines.append(f'{full}{_render_labels(labels)} {_render_value(value)}')
-        for (name, labels), value in sum_items:
+            for (_, labels), value in items:
+                lines.append(f'{full}{_render_labels(labels)} {_render_value(value)}')
+        for name, items in _group_by_name(sum_items):
             full = f'{self.prefix}_{name}'
             lines.append(f'# TYPE {full} summary')
-            lines.append(f'{full}_sum{_render_labels(labels)} {_render_value(value)}')
-            lines.append(f'{full}_count{_render_labels(labels)} '
-                         f'{count_items.get((name, labels), 0)}')
+            for (_, labels), value in items:
+                lines.append(f'{full}_sum{_render_labels(labels)} {_render_value(value)}')
+                lines.append(f'{full}_count{_render_labels(labels)} '
+                             f'{count_items.get((name, labels), 0)}')
         return '\n'.join(lines) + ('\n' if lines else '')
+
+
+def _group_by_name(
+    items: List[Tuple[Tuple[str, Tuple[Tuple[str, str], ...]], float]],
+) -> Iterator[Tuple[str, List[Tuple[Tuple[str, Tuple[Tuple[str, str], ...]], float]]]]:
+    '''Group ``((name, labels), value)`` items by metric name, preserving order.
+
+    Args:
+        items (List[Tuple[Tuple[str, Tuple[Tuple[str, str], ...]], float]]): Sorted
+            metric items.
+
+    Yields:
+        Iterator[Tuple[str, List[...]]]: ``(name, items)`` pairs; ``items`` are the
+        label variants of one metric.
+    '''
+    current: List[Tuple[Tuple[str, Tuple[Tuple[str, str], ...]], float]] = []
+    current_name = ''
+    for item in items:
+        name = item[0][0]
+        if current and name != current_name:
+            yield current_name, current
+            current = []
+        current_name = name
+        current.append(item)
+    if current:
+        yield current_name, current
 
 
 def _render_labels(labels: Tuple[Tuple[str, str], ...]) -> str:

@@ -147,17 +147,22 @@ class FallbackLLM(LLMInterface):
         first = order[0]
         last_exc: Optional[BaseException] = None
         reasons: List[str] = []
+        # Keep the caller's scope (usually the agent name) so agent-scoped
+        # middleware still applies while a fallback provider serves the request.
+        scope = kwargs.get('scope') or '*'
         for index in order:
             provider = self.providers[index]
             reason = provider.missing_credentials() if hasattr(provider, 'missing_credentials') else None
             if reason:
-                self._down_until[index] = float('inf')
+                # Cooldown instead of 'inf': a missing key is reported on every
+                # pass, and a provider must not be excluded for the whole process.
+                self._down_until[index] = time.monotonic() + max(self.cooldown, 60.0)
                 reasons.append(f'{_provider_name(provider, index)}: {reason}')
                 continue
             self.attempts += 1
             emitted = False
             try:
-                async for response in provider._dispatch(dict(kwargs), scope='*'):
+                async for response in provider._dispatch(dict(kwargs), scope=scope):
                     emitted = True
                     name = _provider_name(provider, index)
                     if self.last_provider != name:

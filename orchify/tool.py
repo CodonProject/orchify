@@ -17,6 +17,21 @@ logger = get_logger(__name__)
 
 DEFAULT_CACHE_SIZE = 256
 
+#: How long a caller waits for an identical in-flight call before retrying itself.
+DEFAULT_CACHE_WAIT = 300.0
+
+
+def _cache_wait_seconds() -> float:
+    '''Resolution of ``ORCHIFY_TOOL_CACHE_WAIT`` (seconds, ``0`` = wait forever).'''
+    raw = os.getenv('ORCHIFY_TOOL_CACHE_WAIT')
+    if raw is None or raw.strip() == '':
+        return DEFAULT_CACHE_WAIT
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return DEFAULT_CACHE_WAIT
+    return 0.0 if value <= 0 else value
+
 
 def _read_int_env(name: str, default: int, minimum: int = 0) -> int:
     '''Read an int from the environment, falling back when missing/invalid.'''
@@ -439,7 +454,11 @@ class Tool:
         if not self.cache:
             return self._call_with_retry(kwargs)
 
-        key = f'{self.name}\x00' + json.dumps(kwargs, sort_keys=True, default=str)
+        key = self._cache_key(kwargs)
+        if key is None:
+            # Non-JSON arguments cannot be keyed unambiguously; caching them by
+            # ``str()`` could return another call's result, so skip the cache.
+            return self._call_with_retry(kwargs)
 
         found, value = self._cache_lookup(key)
         if found:
@@ -459,7 +478,7 @@ class Tool:
                     value = self._call_with_retry(kwargs)
                     self._cache_store(key, value)
                     return value
-                slot[0].wait()
+                slot[0].wait(timeout=_cache_wait_seconds())
             finally:
                 self._release_slot(key, slot)
             found, value = self._cache_lookup(key)
@@ -468,6 +487,22 @@ class Tool:
                 self.last_cached = True
                 return value
             retried = True
+
+    def _cache_key(self, kwargs: Dict[str, Any]) -> Optional[str]:
+        '''Serialise call arguments into a cache key, or ``None`` when unsafe.
+
+        Args:
+            kwargs (Dict[str, Any]): Tool arguments.
+
+        Returns:
+            Optional[str]: Deterministic key, or ``None`` for values JSON cannot
+            represent (an object's ``str()`` is not a reliable identity).
+        '''
+        try:
+            shown = json.dumps(kwargs, sort_keys=True, ensure_ascii=False)
+        except (TypeError, ValueError):
+            return None
+        return f'{self.name}\x00{shown}'
 
     def _call_with_retry(self, kwargs: Dict[str, Any]) -> Any:
         '''Call the tool, retrying transient failures per the configured policy.

@@ -274,12 +274,19 @@ class EventStore:
         '''
         run_id = str(getattr(event, 'run_id', '') or '')
         record = self._event_record(event)
+        event_type = str(getattr(event, 'event_type', '') or '')
         with self._lock:
             count = self._counts.get(run_id, 0)
             if count >= self.max_events:
                 return
             self._counts[run_id] = count + 1
             self._buffer.append(record)
+            if event_type in ('run:finish', 'agent:abort'):
+                # The run is over: its counter is only needed to bound the live
+                # journal, so keeping one entry per run would leak forever.
+                self._counts.pop(run_id, None)
+            elif len(self._counts) > 4096:
+                self._counts.pop(next(iter(self._counts)), None)
             due = (time.time() - self._last_flush) >= self.flush_every or self.flush_every == 0
         if due:
             self.flush()

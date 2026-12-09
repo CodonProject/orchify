@@ -253,7 +253,11 @@ class GeminiLLM(LLMInterface):
         headers = {'x-goog-api-key': self.api_key, 'content-type': 'application/json'}
         payload = self._build_payload(messages, tools, temperature, top_p, json_format, max_tokens)
         if extra_data:
-            payload.update(extra_data)
+            # OpenAI-compatible extensions do not belong in a Gemini payload.
+            extra = {k: v for k, v in extra_data.items()
+                     if k not in ('tool_choice', 'parallel_tool_calls',
+                                  'prompt_cache', 'prompt_cache_key')}
+            payload.update(extra)
 
         total_content = ''
         total_cot_content = ''

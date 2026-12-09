@@ -453,7 +453,10 @@ class Plugin:
 
     def _find_active_run(self) -> Optional[str]:
         '''Find the most recent active run for this plugin's scope.'''
-        for run_id, ctx in self.broker.run_contexts.items():
+        # Dict order is insertion order: walk newest-first so a plugin reading
+        # config mid-run sees the context of the run it is serving, not the
+        # oldest still-tracked one.
+        for run_id, ctx in reversed(list(self.broker.run_contexts.items())):
             agent_name = ctx.get('agent_name', '')
             if self.matches(agent_name):
                 return run_id

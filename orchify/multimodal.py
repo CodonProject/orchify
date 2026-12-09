@@ -17,6 +17,7 @@ fetch them.
 import base64
 import mimetypes
 import os
+from functools import lru_cache
 from typing import Any, Dict, List, Optional, Sequence, Union
 
 Source = Union[str, bytes, bytearray, os.PathLike]
@@ -47,6 +48,29 @@ def detect_mime(data: bytes) -> str:
     return 'application/octet-stream'
 
 
+@lru_cache(maxsize=64)
+def _cached_path_data_url(path: str, mtime: float, size: int,
+                          mime: Optional[str]) -> str:
+    '''Inline one local image, cached until its mtime/size changes.
+
+    The same chart or screenshot is attached to every step of a conversation;
+    re-reading and re-encoding it per request is pure overhead.
+
+    Args:
+        path (str): Absolute file path.
+        mtime (float): Modification time of the file (cache key part).
+        size (int): File size (cache key part).
+        mime (Optional[str]): Explicit MIME type override.
+
+    Returns:
+        str: A ``data:`` URL.
+    '''
+    with open(path, 'rb') as handle:
+        data = handle.read()
+    kind = mime or mimetypes.guess_type(path)[0] or detect_mime(data)
+    return f'data:{kind};base64,' + base64.b64encode(data).decode('ascii')
+
+
 def as_data_url(source: Source, *, mime: Optional[str] = None) -> str:
     '''Turn an image source into a ``data:`` URL.
 
@@ -66,10 +90,9 @@ def as_data_url(source: Source, *, mime: Optional[str] = None) -> str:
         return text
     if text.startswith(('http://', 'https://')):
         return text
-    with open(text, 'rb') as handle:
-        data = handle.read()
-    kind = mime or mimetypes.guess_type(text)[0] or detect_mime(data)
-    return f'data:{kind};base64,' + base64.b64encode(data).decode('ascii')
+    path = os.path.abspath(text)
+    stat = os.stat(path)
+    return _cached_path_data_url(path, stat.st_mtime, stat.st_size, mime)
 
 
 def text_part(text: str) -> Dict[str, Any]:

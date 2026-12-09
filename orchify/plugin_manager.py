@@ -144,6 +144,8 @@ class PluginManager:
         self.llm = llm
         for inst in self.plugins.values():
             inst._llm = llm
+            for mw in inst._middlewares:
+                inst._install_middleware(llm, mw)
 
     def unregister(self, name: str) -> None:
         '''Unload (if loaded) and remove a plugin from the registry entirely.'''

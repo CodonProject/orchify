@@ -164,6 +164,7 @@ def test_full_url_and_payload_flavours():
     assert enabled['tools'] == [{'type': 'function'}]
     assert enabled['response_format'] == {'type': 'json_object'}
     assert enabled['max_tokens'] == 128
+    assert 'max_completion_tokens' not in enabled
     assert enabled['thinking'] == {'type': 'enabled'}
 
     disabled = llm._build_payload([], 'gpt-4o', None, 0.7, 1.0, False, None, 'off', 'medium', None)
@@ -172,9 +173,10 @@ def test_full_url_and_payload_flavours():
     on_true = llm._build_payload([], 'gpt-4o', None, 0.7, 1.0, False, None, 'on', 'medium', None)
     assert on_true['thinking'] == {'type': 'enabled'}
 
-    reasoning = llm._build_payload([], 'o3-mini', None, 0.7, 1.0, False, None, 'enabled', 'xhigh', None)
+    reasoning = llm._build_payload([], 'o3-mini', None, 0.7, 1.0, False, 64, 'enabled', 'xhigh', None)
     assert 'temperature' not in reasoning and 'top_p' not in reasoning
     assert reasoning['reasoning_effort'] == 'high'
+    assert reasoning['max_completion_tokens'] == 64 and 'max_tokens' not in reasoning
     assert 'thinking' not in reasoning
 
     minimal = llm._build_payload([], 'o1-preview', None, 0.7, 1.0, False, None, 'enabled', 'minimal', None)

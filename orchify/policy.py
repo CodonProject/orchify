@@ -23,6 +23,10 @@ from fnmatch import translate
 from functools import lru_cache
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Union
 
+from orchify.utils import get_logger
+
+logger = get_logger(__name__)
+
 ALLOW = 'allow'
 ASK = 'ask'
 DENY = 'deny'
@@ -356,15 +360,23 @@ def policy_from_env(environ: Optional[Dict[str, str]] = None) -> Optional[ToolPo
     if not raw:
         return None
     rules: List[ToolRule] = []
+    skipped: List[str] = []
     for chunk in raw.split(','):
         entry = chunk.strip()
         if not entry or '=' not in entry:
+            skipped.append(entry or '<empty>')
             continue
         pattern, action = entry.rsplit('=', 1)
         pattern, action = pattern.strip(), action.strip().lower()
         if not pattern or action not in ACTIONS:
+            skipped.append(entry)
             continue
         rules.append(ToolRule(pattern, action))
+    if skipped:
+        message = f'ignored {len(skipped)} malformed {DEFAULT_POLICY_ENV} entr(ies): {skipped}'
+        if str(env.get('ORCHIFY_TOOL_POLICY_STRICT', '') or '').lower() in ('1', 'true', 'yes'):
+            raise ValueError(message)
+        logger.warning('orchify.policy: %s', message)
     if not rules:
         return None
     return ToolPolicy(rules, default=ALLOW)

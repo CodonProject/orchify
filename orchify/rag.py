@@ -186,7 +186,9 @@ class VectorIndex:
         Returns:
             List[Hit]: Hits ordered by descending score.
         '''
-        limit = max(1, int(k or 1))
+        if int(k or 0) <= 0:
+            return []
+        limit = int(k)
         if not self.documents or not query:
             return []
         vector = self.embeddings.embed_one(query)
@@ -249,6 +251,7 @@ class VectorIndex:
             VectorIndex: The loaded index.
         '''
         index = cls(embeddings, min_score=min_score)
+        header_seen = False
         with open(path, 'r', encoding='utf-8') as handle:
             for number, line in enumerate(handle):
                 line = line.strip()
@@ -259,8 +262,12 @@ class VectorIndex:
                 except ValueError:
                     logger.warning('rag: skipping damaged line %d in %s', number + 1, path)
                     continue
-                if number == 0 and 'vector' not in record:
-                    continue
+                if not header_seen:
+                    header_seen = True
+                    # The first record is the header written by save(); a leading
+                    # blank or damaged line must not turn the header into a document.
+                    if isinstance(record, dict) and 'vector' not in record:
+                        continue
                 index.documents.append(Document(text=str(record.get('text') or ''),
                                                 metadata=dict(record.get('metadata') or {}),
                                                 doc_id=str(record.get('doc_id') or '')))

@@ -318,7 +318,15 @@ class SummarizingContextPlugin(Plugin):
         else:
             self.stats['fallbacks'] += 1
             note = header
-        fitted = [{'role': 'user', 'content': note}] + kept_messages
+        # Providers reject two ``user`` messages in a row, so the recap is
+        # prepended to the oldest kept user message instead of becoming a new one.
+        if (kept_messages and kept_messages[0].get('role') == 'user'
+                and isinstance(kept_messages[0].get('content'), str)):
+            first = dict(kept_messages[0])
+            first['content'] = f'{note}\n\n{first["content"]}'
+            fitted = [first] + kept_messages[1:]
+        else:
+            fitted = [{'role': 'user', 'content': note}] + kept_messages
         after = system_tokens + estimate_message(fitted[0]) + (used - system_tokens)
         if before - after < self.min_savings:
             return result

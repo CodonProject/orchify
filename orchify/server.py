@@ -26,6 +26,7 @@ The contract of every endpoint is documented in ``docs/api-contract.md``.
 FastAPI is an optional dependency: ``pip install "orchify[web]"``.
 '''
 
+import asyncio
 import json
 import os
 import threading
@@ -33,9 +34,10 @@ import time
 from collections import OrderedDict, deque
 from contextlib import asynccontextmanager
 from typing import Any, Callable, Deque, Dict, Iterable, List, Optional, Tuple
+from urllib.parse import quote, unquote
 
 try:  # optional extra
-    from fastapi import Depends, FastAPI, HTTPException, Query, Request
+    from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
     from fastapi.responses import PlainTextResponse, Response, StreamingResponse
     from pydantic import BaseModel, Field
 except ImportError as exc:  # pragma: no cover - depends on the environment
@@ -46,25 +48,36 @@ except ImportError as exc:  # pragma: no cover - depends on the environment
 import orchify.api as api
 from orchify import Agent
 from orchify.broker import orchify_broker
+from orchify.webhook import orchify_webhook
 from orchify.utils import get_logger
 
 logger = get_logger(__name__)
 
-#: ``run_id`` contains ``#``, which would truncate a URL path as a fragment.
+#: ``run_id`` may contain ``#``, which would truncate a URL path as a fragment.
 _ID_RAW = '#'
 _ID_SAFE = '!'
+#: Marker for ids that already contain ``!`` or ``%`` (cannot use ``#`` -> ``!``).
+_ID_ESCAPE = '!'
 
 
 def url_id(run_id: str) -> str:
     '''Convert a run id into its URL-safe form.
 
+    Plain ids replace ``#`` with ``!`` (``'demo#abc'`` -> ``'demo!abc'``). An
+    id that already contains ``!`` or ``%`` cannot use that substitution without
+    colliding, so it is percent-escaped behind a leading ``!`` marker; ``norm_id``
+    reverses both forms.
+
     Args:
         run_id (str): Real run id, e.g. ``'demo#a1b2c3d4'``.
 
     Returns:
-        str: The id with ``#`` replaced by ``!``.
+        str: The URL-safe id.
     '''
-    return str(run_id).replace(_ID_RAW, _ID_SAFE)
+    text = str(run_id)
+    if _ID_SAFE in text or '%' in text:
+        return _ID_ESCAPE + quote(text, safe='')
+    return text.replace(_ID_RAW, _ID_SAFE)
 
 
 def norm_id(raw: str) -> str:
@@ -76,7 +89,10 @@ def norm_id(raw: str) -> str:
     Returns:
         str: The real run id.
     '''
-    return str(raw).replace(_ID_SAFE, _ID_RAW)
+    text = str(raw)
+    if text.startswith(_ID_ESCAPE):
+        return unquote(text[1:])
+    return text.replace(_ID_SAFE, _ID_RAW)
 
 
 def with_url_id(record: Dict[str, Any]) -> Dict[str, Any]:
@@ -111,6 +127,7 @@ KEEP_TYPES = {
     'run:llm:retry': 'budget',
     'agent:start': 'status',
     'agent:reason:finish': 'reason',
+    'agent:answer': 'text',
     'agent:finish': 'status',
     'agent:abort': 'error',
     'tool:call:start': 'tool',
@@ -132,9 +149,10 @@ class EventLog:
     '''Ring buffer of per-run events, readable by polling or by blocking wait.
 
     Subscribes with ``background=True`` on the shared dispatcher, so a slow
-    consumer never slows a run down. Token-level ``agent:answer`` and
-    ``tool:assembly:*`` events are dropped (they are noise for a UI), while
-    ``agent:reason:step`` chunks are merged into one ``agent:reason:finish``.
+    consumer never slows a run down. Token-level ``agent:answer`` chunks are kept
+    as ``text`` records for typewriter effects (whitespace preserved), while
+    ``tool:assembly:*`` events are dropped and ``agent:reason:step`` chunks are
+    merged into one ``agent:reason:finish``.
 
     Attributes:
         per_run (int): Events kept per run (oldest are dropped).
@@ -161,6 +179,12 @@ class EventLog:
         # One condition per run, all sharing ``_lock``: a new event wakes only
         # the streams waiting on that run instead of every connected client.
         self._conds: Dict[str, threading.Condition] = {}
+        # Live waiters per run; the eviction cap skips a run only while it has
+        # one, so ``_conds`` cannot pin a finished run forever.
+        self._waiters: Dict[str, int] = {}
+        # Async wake-ups for SSE streams: one event per waiting coroutine.
+        self._async_wake: Dict[str, List[asyncio.Event]] = {}
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._buf: Dict[str, Deque[Dict[str, Any]]] = {}
         self._reason: Dict[str, List[str]] = {}
         self._finished: set = set()
@@ -192,6 +216,30 @@ class EventLog:
             except Exception:
                 pass
             self._binding = None
+
+    def forget(self, run_id: str) -> bool:
+        '''Drop every buffered trace of one run.
+
+        Args:
+            run_id (str): The run to forget.
+
+        Returns:
+            bool: True when the run had buffered events, False when unknown.
+        '''
+        with self._lock:
+            existed = run_id in self._buf
+            self._buf.pop(run_id, None)
+            self._reason.pop(run_id, None)
+            self._conds.pop(run_id, None)
+            self._waiters.pop(run_id, None)
+            self._async_wake.pop(run_id, None)
+            if run_id in self._finished:
+                self._finished.discard(run_id)
+                try:
+                    self._done.remove(run_id)
+                except ValueError:
+                    pass
+            return existed
 
     # ---------------------------------------------------------------- records
 
@@ -232,6 +280,9 @@ class EventLog:
             if str(payload.get('stopped')).lower() == 'true':
                 parts.append('stopped')
             return ' | '.join(parts)
+        if event_type == 'agent:answer':
+            # Token deltas must keep their exact whitespace, not collapse it.
+            return str(getattr(event, 'content', '') or payload.get('content', ''))
         if event_type == 'run:start':
             return str(payload.get('user_input', ''))[:200]
         if event_type == 'agent:finish':
@@ -272,7 +323,7 @@ class EventLog:
                 with self._lock:
                     self._reason.setdefault(run_id, []).append(content)
             return
-        if event_type == 'agent:answer' or event_type.startswith('tool:assembly:'):
+        if event_type.startswith('tool:assembly:'):
             with self._lock:
                 self.dropped += 1
             return
@@ -313,12 +364,36 @@ class EventLog:
                     self._done.append(run_id)
                 self._evict_locked()
             cond.notify_all()
+            self._wake_async_waiters_locked(run_id)
             if event_type in _TERMINAL_TYPES:
                 # Waiters already woke and saw ``finished``; a late stream re-reads
                 # ``_finished`` before it starts waiting, so the condition can go.
                 self._conds.pop(run_id, None)
 
     # ------------------------------------------------------------------- reads
+
+    def _wake_async_waiters_locked(self, run_id: str) -> None:
+        '''Wake the async streams waiting on one run.
+
+        Must be called with ``_lock`` held. The event loop is captured when the
+        first stream subscribes; ``call_soon_threadsafe`` makes this safe even
+        when the broker emits from a worker thread.
+
+        Args:
+            run_id (str): Real run id.
+        '''
+        wakes = self._async_wake.get(run_id)
+        if not wakes:
+            return
+        loop = self._loop
+        for wake in wakes:
+            if loop is not None and loop.is_running():
+                try:
+                    loop.call_soon_threadsafe(wake.set)
+                    continue
+                except RuntimeError:  # loop closed between check and call
+                    pass
+            wake.set()
 
     def _evict_locked(self) -> None:
         '''Drop the oldest finished runs until ``max_runs`` is respected.
@@ -335,7 +410,7 @@ class EventLog:
             run_id = self._done.popleft()
             if run_id not in self._buf:
                 continue
-            if run_id in self._conds:
+            if run_id in self._waiters or run_id in self._conds:
                 # A stream is still attached; retry it on the next eviction.
                 self._done.append(run_id)
                 continue
@@ -388,21 +463,86 @@ class EventLog:
         '''
         deadline = time.monotonic() + max(0.0, float(timeout))
         with self._lock:
-            cond = self._cond_for(run_id)
-        while True:
-            with cond:
-                buf = self._buf.get(run_id)
-                if buf and buf[-1]['seq'] <= seq:
-                    items: List[Dict[str, Any]] = []
+            self._waiters[run_id] = self._waiters.get(run_id, 0) + 1
+        try:
+            while True:
+                with self._lock:
+                    buf = self._buf.get(run_id)
+                    if buf and buf[-1]['seq'] <= seq:
+                        items: List[Dict[str, Any]] = []
+                    else:
+                        items = [dict(item) for item in buf if item['seq'] > seq] if buf else []
+                    done = run_id in self._finished
+                    if items or done:
+                        return items, done
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        return [], False
+                    cond = self._cond_for(run_id)
+                    # ``Condition.wait`` releases the lock while parked.
+                    cond.wait(min(remaining, 1.0))
+        finally:
+            with self._lock:
+                left = self._waiters.get(run_id, 1) - 1
+                if left <= 0:
+                    self._waiters.pop(run_id, None)
+                    # Drop a condition nobody is waiting on any more; otherwise a
+                    # timed-out stream would pin the run against eviction.
+                    if run_id not in self._finished:
+                        self._conds.pop(run_id, None)
                 else:
-                    items = [dict(item) for item in buf if item['seq'] > seq] if buf else []
-                done = run_id in self._finished
+                    self._waiters[run_id] = left
+
+    async def wait_async(self, run_id: str, seq: int = 0,
+                         timeout: float = 15.0) -> Tuple[List[Dict[str, Any]], bool]:
+        '''Async variant of :meth:`wait_for` used by the SSE endpoint.
+
+        Unlike a blocking call run in a worker thread, this parks the coroutine
+        without holding an anyio thread slot, so many streams cost no threads.
+
+        Args:
+            run_id (str): Real run id.
+            seq (int): Last sequence number already sent.
+            timeout (float): Seconds to wait before returning empty-handed.
+
+        Returns:
+            Tuple[List[Dict[str, Any]], bool]: New events and whether the run is done.
+        '''
+        loop = asyncio.get_running_loop()
+        self._loop = loop
+        wake = asyncio.Event()
+        with self._lock:
+            self._async_wake.setdefault(run_id, []).append(wake)
+        try:
+            deadline = time.monotonic() + max(0.0, float(timeout))
+            while True:
+                wake.clear()
+                with self._lock:
+                    buf = self._buf.get(run_id)
+                    if buf and buf[-1]['seq'] <= seq:
+                        items: List[Dict[str, Any]] = []
+                    else:
+                        items = [dict(item) for item in buf if item['seq'] > seq] if buf else []
+                    done = run_id in self._finished
                 if items or done:
                     return items, done
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     return [], False
-                cond.wait(min(remaining, 1.0))
+                try:
+                    await asyncio.wait_for(wake.wait(), timeout=min(remaining, 1.0))
+                except asyncio.TimeoutError:
+                    pass
+        finally:
+            with self._lock:
+                wakes = self._async_wake.get(run_id)
+                if wakes is not None:
+                    try:
+                        wakes.remove(wake)
+                    except ValueError:
+                        pass
+                    if not wakes:
+                        self._async_wake.pop(run_id, None)
 
     def stats(self) -> Dict[str, Any]:
         '''Return buffer statistics.
@@ -546,6 +686,9 @@ class Quota:
         self.max_cost = max(0.0, float(max_cost or 0.0))
         self._lock = threading.Lock()
         self._active = 0
+        self._inflight: Dict[str, str] = {}
+        self._done: Deque[str] = deque()
+        self._done_set: set = set()
         self._events: Dict[str, Deque[float]] = {}
         self._usage: Dict[str, Dict[str, float]] = {}
 
@@ -586,22 +729,63 @@ class Quota:
                         f'(limit ${self.max_cost:.6f})')
         return None
 
-    def acquire(self, session_id: str) -> None:
+    def acquire(self, session_id: str, run_id: str = '') -> None:
         '''Record a started run.
 
         Args:
             session_id (str): Session identifier.
+            run_id (str): Run identifier. When given, the in-flight slot is
+                bound to it so the terminal event can release it exactly once.
         '''
         now = time.time()
         with self._lock:
-            self._active += 1
+            if run_id and run_id in self._inflight:
+                return
             self._trim(session_id, now).append(now)
             self._usage_locked(session_id)['runs'] += 1
+            if run_id and run_id in self._done_set:
+                # The run finished before the server learned its id: its slot
+                # was already released, so only the counters are updated.
+                self._done_set.discard(run_id)
+                return
+            self._active += 1
+            if run_id:
+                self._inflight[run_id] = session_id
 
-    def release(self) -> None:
-        '''Record a finished run.'''
+    def _remember_done_locked(self, run_id: str) -> None:
+        '''Remember a run that ended without a bound slot.
+
+        Args:
+            run_id (str): Run identifier; nothing happens for an empty id.
+        '''
+        if not run_id or run_id in self._done_set:
+            return
+        self._done.append(run_id)
+        self._done_set.add(run_id)
+        while len(self._done) > 4096:
+            stale = self._done.popleft()
+            self._done_set.discard(stale)
+
+    def release(self, run_id: str = '') -> bool:
+        '''Record a finished run and free its in-flight slot.
+
+        A run id is released at most once: repeated terminal events (or a run
+        that finished before :meth:`acquire` bound it) never free two slots.
+
+        Args:
+            run_id (str): Run identifier; empty releases one slot directly.
+
+        Returns:
+            bool: True when an in-flight slot was freed by this call.
+        '''
         with self._lock:
+            if run_id:
+                if run_id not in self._inflight:
+                    self._remember_done_locked(run_id)
+                    return False
+                self._inflight.pop(run_id, None)
             self._active = max(0, self._active - 1)
+            return True
 
     def charge(self, session_id: str, *, tokens: int = 0, cost: float = 0.0) -> None:
         '''Add usage to a session.
@@ -617,13 +801,13 @@ class Quota:
             usage['cost'] += max(0.0, float(cost or 0.0))
 
     def record_run(self, event: Any) -> None:
-        '''Charge a ``run:finish`` event to the run's agent name.
+        '''Charge a terminal run event to its session and free its slot.
 
-        The server names every session agent after its session id, so the event's
-        ``agent_name`` is the session key.
+        The run is charged to the session bound by :meth:`acquire`; when the run
+        did not come through the server, the event's ``agent_name`` is used.
 
         Args:
-            event (Any): A ``run:finish`` event.
+            event (Any): A terminal ``run:finish`` event.
         '''
         payload = getattr(event, 'payload', None) or {}
         usage = payload.get('usage') or {}
@@ -631,9 +815,17 @@ class Quota:
             (usage.get('prompt_tokens') or 0) + (usage.get('completion_tokens') or 0))
         budget = payload.get('budget') or {}
         cost = budget.get('usd') or 0.0
-        session_id = getattr(event, 'agent_name', '') or ''
+        run_id = str(getattr(event, 'run_id', '') or '')
+        session_id = ''
+        if run_id:
+            with self._lock:
+                session_id = self._inflight.get(run_id, '')
+        if not session_id:
+            session_id = str(getattr(event, 'agent_name', '') or '')
         if session_id:
             self.charge(session_id, tokens=int(tokens or 0), cost=float(cost or 0.0))
+        if run_id:
+            self.release(run_id)
 
     def attach(self, broker: Any = None) -> Any:
         '''Charge finished runs automatically.
@@ -691,6 +883,7 @@ class Quota:
             usage = {sid: len(self._trim(sid, now)) for sid in list(self._events)}
             return {
                 'active': self._active,
+                'inflight': len(self._inflight),
                 'max_concurrent': self.max_concurrent,
                 'max_per_window': self.max_per_window,
                 'window': self.window,
@@ -817,6 +1010,8 @@ def create_app(*, agent: Optional[Agent] = None,
         mcp (Any): An :class:`orchify.mcp_server.MCPHTTPServer`, an
             ``MCPStdioServer`` to wrap, or ``None`` to skip the endpoint.
         mcp_path (str): Path of the MCP endpoint (streamable HTTP).
+        ``ORCHIFY_WEBHOOK_URL``/``ORCHIFY_WEBHOOK_SECRET`` (env): when set,
+            POST each terminal run event (``run:finish``/``agent:abort``).
         title (str): OpenAPI title.
 
     Returns:
@@ -840,14 +1035,17 @@ def create_app(*, agent: Optional[Agent] = None,
         agent_factory = lambda session: _agent_from_parts(session, tools, system_prompt)  # noqa: E731
     pool = SessionPool(agent_factory, capacity=session_capacity)
     log = events or EventLog(per_run=poll_per_run, max_runs=poll_max_runs)
+    orchify_webhook.url = os.environ.get('ORCHIFY_WEBHOOK_URL', '').strip()
+    orchify_webhook.secret = os.environ.get('ORCHIFY_WEBHOOK_SECRET', '')
 
     local_metrics = metrics
     local_tracer = tracer
+    fallback_metrics = None
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         quota_binding = None
-        if quota.max_tokens or quota.max_cost:
+        if quota.max_tokens or quota.max_cost or quota.max_concurrent:
             quota_binding = quota.attach(orchify_broker)
         if local_metrics is not None:
             local_metrics.attach(orchify_broker)
@@ -864,10 +1062,24 @@ def create_app(*, agent: Optional[Agent] = None,
                 quota.detach(quota_binding)
             if local_metrics is not None:
                 local_metrics.detach()
+            if fallback_metrics is not None:
+                fallback_metrics.detach()
             if local_tracer is not None:
                 local_tracer.detach()
 
     app = FastAPI(title=title, version='0.1.0', lifespan=lifespan)
+    cors_origins = [part.strip() for part in
+                    os.environ.get('ORCHIFY_CORS_ORIGINS', '').split(',')
+                    if part.strip()]
+    if cors_origins:
+        from fastapi.middleware.cors import CORSMiddleware
+
+        app.add_middleware(
+            CORSMiddleware,
+            allow_origins=cors_origins,
+            allow_methods=['*'],
+            allow_headers=['*'],
+        )
     app.state.pool = pool
     app.state.events = log
     app.state.quota = quota
@@ -883,8 +1095,13 @@ def create_app(*, agent: Optional[Agent] = None,
         @app.post(mcp_path, dependencies=[Depends(auth)])
         async def mcp_post(request: Request) -> Response:
             '''Handle one JSON-RPC message (or batch) over streamable HTTP.'''
-            status, headers, body = transport.handle_post(await request.body(), request.headers)
-            return Response(content=body, status_code=status, headers=headers)
+            from starlette.concurrency import run_in_threadpool
+
+            body = await request.body()
+            # ``handle_post`` may run tools and block on I/O; keep it off the loop.
+            status, headers, payload = await run_in_threadpool(
+                transport.handle_post, body, request.headers)
+            return Response(content=payload, status_code=status, headers=headers)
 
         @app.get(mcp_path, dependencies=[Depends(auth)])
         def mcp_get(request: Request) -> Response:
@@ -945,6 +1162,36 @@ def create_app(*, agent: Optional[Agent] = None,
             'orchify': api.status(),
         }
 
+    @app.get('/api/version')
+    def version() -> Dict[str, Any]:
+        '''Library and HTTP API versions plus the configured model.
+
+        Returns:
+            Dict[str, Any]: ``name``, ``version``, ``api_version`` and ``model``.
+        '''
+        from orchify import __version__ as orchify_version
+
+        return {
+            'name': 'orchify',
+            'version': orchify_version,
+            'api_version': '0.1.0',
+            'model': os.environ.get('MODEL_ID', ''),
+        }
+
+    @app.get('/api/ready')
+    def ready() -> Dict[str, Any]:
+        '''Readiness probe: the event log is attached and the worker is alive.
+
+        Returns:
+            Dict[str, Any]: ``ok`` plus one check per dependency.
+        '''
+        event_log = log._binding is not None
+        thread = getattr(orchify_broker, '_thread', None)
+        worker = bool(thread.is_alive()) if thread is not None else True
+        checks = {'event_log': event_log, 'broker': worker}
+        return {'ok': all(checks.values()), 'checks': checks,
+                'model': os.environ.get('MODEL_ID', '')}
+
     @app.get('/metrics', response_class=PlainTextResponse)
     def scrape() -> PlainTextResponse:
         '''Prometheus scrape endpoint.
@@ -952,10 +1199,12 @@ def create_app(*, agent: Optional[Agent] = None,
         Returns:
             PlainTextResponse: Metrics in text exposition format.
         '''
+        nonlocal fallback_metrics
         if local_metrics is None:
-            from orchify.telemetry import Metrics as _Metrics
-            fallback = _Metrics('orchify').attach(orchify_broker)
-            return PlainTextResponse(fallback.render())
+            if fallback_metrics is None:
+                from orchify.telemetry import Metrics as _Metrics
+                fallback_metrics = _Metrics('orchify').attach(orchify_broker)
+            return PlainTextResponse(fallback_metrics.render())
         return PlainTextResponse(local_metrics.render())
 
     # --------------------------------------------------------------- run routes
@@ -974,10 +1223,10 @@ def create_app(*, agent: Optional[Agent] = None,
         Raises:
             HTTPException: 409 when the session is busy, 429 over quota, 500 on error.
         '''
-        session_agent = pool.get(body.session_id)
         reason = quota.check(body.session_id)
         if reason:
             raise HTTPException(status_code=429, detail=reason)
+        session_agent = pool.get(body.session_id)
         try:
             run_id = session_agent.run(body.text, max_steps=body.max_steps)
         except Exception as exc:  # noqa: BLE001
@@ -988,7 +1237,7 @@ def create_app(*, agent: Optional[Agent] = None,
                     detail='this session already has a run in flight',
                 ) from exc
             raise HTTPException(status_code=500, detail=f'{name}: {exc}') from exc
-        quota.acquire(body.session_id)
+        quota.acquire(body.session_id, run_id=run_id)
         return {
             'run_id': run_id,
             'run_id_url': url_id(run_id),
@@ -1023,23 +1272,28 @@ def create_app(*, agent: Optional[Agent] = None,
     @app.get('/api/runs')
     def list_runs(status: Optional[str] = None,
                   limit: int = Query(20, ge=1, le=100),
+                  offset: int = Query(0, ge=0),
                   _: None = Depends(auth)) -> Dict[str, Any]:
         '''List runs, newest first, merging live and finished records.
 
         Args:
             status (Optional[str]): Filter by status.
             limit (int): Maximum rows.
+            offset (int): Rows to skip for paging.
             _ (None): Authentication dependency.
 
         Returns:
-            Dict[str, Any]: ``total``, ``active`` and ``items``.
+            Dict[str, Any]: ``total`` (rows in this page), ``active``,
+            ``offset``, ``has_more`` and ``items``.
         '''
         live = api.runs(status=status)
-        finished = api.history(limit=limit, status=status)
+        # Fetch one extra finished row so a full page can say whether more exist.
+        finished = api.history(limit=limit + offset + 1, status=status)
         rows = [with_url_id(row) for row in live + finished]
         rows.sort(key=lambda row: row.get('started_at') or 0, reverse=True)
-        rows = rows[:limit]
-        return {'total': len(rows), 'active': len(live), 'items': rows}
+        page = rows[offset:offset + limit]
+        return {'total': len(page), 'active': len(live), 'offset': offset,
+                'has_more': len(rows) > offset + limit, 'items': page}
 
     @app.get('/api/runs/{run_id}')
     def get_run(run_id: str, _: None = Depends(auth)) -> Dict[str, Any]:
@@ -1060,37 +1314,69 @@ def create_app(*, agent: Optional[Agent] = None,
             raise HTTPException(status_code=404, detail=f'unknown run: {run_id}')
         return with_url_id(record)
 
+    @app.delete('/api/runs/{run_id}')
+    def purge_run(run_id: str, _: None = Depends(auth)) -> Dict[str, Any]:
+        '''Forget the buffered events of one run.
+
+        Args:
+            run_id (str): URL-safe run id.
+            _ (None): Authentication dependency.
+
+        Returns:
+            Dict[str, Any]: ``deleted`` and the run id.
+
+        Raises:
+            HTTPException: 404 when the run has no buffered events.
+        '''
+        real = norm_id(run_id)
+        if not log.forget(real):
+            raise HTTPException(status_code=404, detail=f'unknown run: {run_id}')
+        return {'deleted': True, 'run_id': run_id}
+
     @app.get('/api/runs/{run_id}/events')
     def get_events(run_id: str, since: int = 0,
+                   limit: int = Query(0, ge=0, le=5000),
                    _: None = Depends(auth)) -> Dict[str, Any]:
         '''Poll new events of one run.
 
         Args:
             run_id (str): URL-safe run id.
             since (int): Last sequence number already seen.
+            limit (int): Maximum events to return; ``0`` returns every new event.
             _ (None): Authentication dependency.
 
         Returns:
-            Dict[str, Any]: ``run_id``, ``items`` and ``last_seq``.
+            Dict[str, Any]: ``run_id``, ``items``, ``last_seq``, ``finished`` and
+            ``has_more`` (another page is waiting behind this one).
         '''
         real = norm_id(run_id)
         items = log.since(real, since)
+        has_more = bool(limit) and len(items) > limit
+        if limit:
+            items = items[:limit]
         last = items[-1]['seq'] if items else since
         return {'run_id': real, 'items': items, 'last_seq': last,
-                'finished': log.finished(real)}
+                'finished': log.finished(real), 'has_more': has_more}
 
     @app.get('/api/runs/{run_id}/events/stream')
-    def stream_events(run_id: str, since: int = 0,
-                      _: None = Depends(auth)) -> StreamingResponse:
+    async def stream_events(run_id: str, since: int = 0,
+                            last_event_id: Optional[str] = Header(
+                                default=None, alias='Last-Event-ID'),
+                            _: None = Depends(auth)) -> StreamingResponse:
         '''Stream the events of one run as server-sent events.
 
-        Emits ``data: {json}`` per event, a ``: keep-alive`` comment when idle,
-        ``event: done`` once the run reached a terminal event, and stops after
-        ``ORCHIFY_SSE_TIMEOUT`` seconds without progress (default 1800).
+        Emits ``id: <seq>`` plus ``data: {json}`` per event, so a browser client
+        that reconnects with a ``Last-Event-ID`` header resumes exactly after the
+        last event it saw; ``?since=`` is the same cursor for non-browser clients.
+        Also emits a ``: keep-alive`` comment when idle, ``event: done`` once the
+        run reached a terminal event, and stops after ``ORCHIFY_SSE_TIMEOUT``
+        seconds without progress (default 1800).
 
         Args:
             run_id (str): URL-safe run id.
             since (int): Last sequence number already seen.
+            last_event_id (Optional[str]): ``Last-Event-ID`` sent by a reconnecting
+                browser; wins over ``since`` when it is larger.
             _ (None): Authentication dependency.
 
         Returns:
@@ -1099,17 +1385,21 @@ def create_app(*, agent: Optional[Agent] = None,
         real = norm_id(run_id)
         idle_limit = float(os.environ.get('ORCHIFY_SSE_TIMEOUT', '1800') or 1800)
         run_known = api.run(real) is not None
+        start = int(since)
+        if last_event_id and str(last_event_id).strip().isdigit():
+            start = max(start, int(str(last_event_id).strip()))
 
-        def generate():
-            cursor = int(since)
+        async def generate():
+            cursor = start
             idle_since = time.monotonic()
             yield ': connected\n\n'
             while True:
-                items, done = log.wait_for(real, cursor, timeout=15.0)
+                items, done = await log.wait_async(real, cursor, timeout=15.0)
                 for item in items:
                     cursor = max(cursor, int(item['seq']))
                     idle_since = time.monotonic()
-                    yield f'data: {json.dumps(item, ensure_ascii=False)}\n\n'
+                    yield (f"id: {item['seq']}\ndata: "
+                           f"{json.dumps(item, ensure_ascii=False)}\n\n")
                 if done and not items:
                     record = api.run(real) or {}
                     summary = {

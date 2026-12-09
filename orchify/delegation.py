@@ -21,7 +21,7 @@ import contextvars
 import itertools
 import logging
 import threading
-from typing import Any, Callable, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from orchify.tool import Tool, tool
 
@@ -131,14 +131,13 @@ class Delegation:
         self.names.append(child_name)
         return child
 
-    @staticmethod
-    def _clone(template: Any, name: str) -> Any:
-        '''Clone a template agent, dropping the delegate tool from its toolbox.'''
+    def _clone(self, template: Any, name: str) -> Any:
+        '''Clone a template agent, dropping the delegation tool from its toolbox.'''
         from orchify.agent import Agent
 
         tools = []
         for candidate in getattr(template, 'tools', {}).values():
-            if getattr(candidate, 'name', '') in ('delegate',) or getattr(
+            if getattr(candidate, 'name', '') == self.tool_name or getattr(
                     candidate, 'description', '').startswith('Run a sub-agent'):
                 continue
             tools.append(candidate)

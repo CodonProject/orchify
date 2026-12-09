@@ -34,11 +34,17 @@ _FINAL_FIELDS = ('content', 'reasoning', 'tool_calls', 'finish_reason',
                  'prompt_cache_miss_tokens', 'total_tokens')
 
 
-def _encode(response: Response) -> Dict[str, Any]:
+def _encode(response: Response, previous_total: Any = None) -> Dict[str, Any]:
     '''Turn one streamed response into a JSON-able record.
+
+    ``total_tool_call`` is cumulative: it grows with every assembly chunk, so
+    storing it on each chunk made a long tool stream quadratic in size. When it
+    did not change since the previous chunk, the entry stores ``None`` and the
+    decoder reuses the previous value.
 
     Args:
         response (Response): A response yielded by a provider.
+        previous_total (Any): ``total_tool_call`` of the previous chunk, if any.
 
     Returns:
         Dict[str, Any]: The encoded entry.
@@ -48,7 +54,11 @@ def _encode(response: Response) -> Dict[str, Any]:
     entry: Dict[str, Any] = {'is_final': bool(response.is_final)}
     if chunk is not None:
         payload = {name: getattr(chunk, name) for name in _CHUNK_FIELDS}
-        payload['total_tool_call'] = [dict(call) for call in payload['total_tool_call'] or []]
+        total = payload['total_tool_call'] or []
+        if previous_total is not None and total == previous_total:
+            payload['total_tool_call'] = None
+        else:
+            payload['total_tool_call'] = [dict(call) for call in total]
         entry['chunk'] = payload
     if final is not None:
         payload = {name: getattr(final, name) for name in _FINAL_FIELDS}
@@ -57,11 +67,12 @@ def _encode(response: Response) -> Dict[str, Any]:
     return entry
 
 
-def _decode(entry: Dict[str, Any]) -> Response:
+def _decode(entry: Dict[str, Any], previous_total: Any = None) -> Response:
     '''Rebuild a response from an encoded entry.
 
     Args:
         entry (Dict[str, Any]): One encoded response.
+        previous_total (Any): ``total_tool_call`` of the previously decoded chunk.
 
     Returns:
         Response: The replayed response.
@@ -72,7 +83,10 @@ def _decode(entry: Dict[str, Any]) -> Response:
     final = None
     if chunk_data is not None:
         payload = dict(chunk_data)
-        payload['total_tool_call'] = [dict(call) for call in payload.get('total_tool_call') or []]
+        total = payload.get('total_tool_call')
+        if total is None:
+            total = [dict(call) for call in previous_total or []]
+        payload['total_tool_call'] = [dict(call) for call in total or []]
         chunk = Chunk(**payload)
     if final_data is not None:
         payload = dict(final_data)
@@ -123,9 +137,12 @@ class RecordingLLM(LLMInterface):
                                   'responses': []}
         self.calls.append(record)
         self._current = record
+        previous_total: Any = None
         try:
             async for response in self.provider._core_request(**kwargs):
-                record['responses'].append(_encode(response))
+                record['responses'].append(_encode(response, previous_total))
+                if response.current_chunk is not None:
+                    previous_total = response.current_chunk.total_tool_call
                 yield response
         finally:
             self._current = None
@@ -249,5 +266,9 @@ class ReplayLLM(LLMInterface):
                     f'request #{self.position + 1} differs from the recording; '
                     'disable strict mode to replay anyway')
         self.position += 1
+        previous_total: Any = None
         for entry in record.get('responses') or []:
-            yield _decode(entry)
+            response = _decode(entry, previous_total)
+            if response.current_chunk is not None:
+                previous_total = response.current_chunk.total_tool_call
+            yield response

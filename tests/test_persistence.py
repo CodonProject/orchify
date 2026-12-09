@@ -31,6 +31,26 @@ def _usage_step(content, usage):
     return {'final': payload}
 
 
+def test_event_store_forgets_counters_of_finished_runs():
+    '''The per-run event counter is dropped when the run terminates.'''
+    from orchify.event import RuntimeEvent
+
+    directory = _directory()
+    store = EventStore(directory, flush_every=0)
+    try:
+        def event(event_type, run_id='r#1'):
+            return RuntimeEvent(agent_name='a', agent_code='c', turn_id='t1',
+                                event_type=event_type, payload={}, run_id=run_id)
+        store.record(event('run:start'))
+        store.record(event('agent:reason:step'))
+        assert store._counts == {'r#1': 2}
+        store.record(event('run:finish'))
+        assert 'r#1' not in store._counts
+        assert store._counts == {}
+    finally:
+        _drop(directory)
+
+
 def test_checkpoints_capture_each_step_and_resume_rewinds():
     '''Every finished step is checkpointed and can be restored into a new agent.'''
     directory = _directory()

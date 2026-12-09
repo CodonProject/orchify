@@ -10,10 +10,12 @@ from orchify.env        import req_model
 from orchify.errors     import MissingCredentials, RunFailed, RunTimeout, UnknownRun
 from orchify.broker     import orchify_broker, ApprovalTimeout, RunStopped, POLL_INTERVAL, make_turn_id
 from orchify.backend    import orchify_web_backend
+from orchify.webhook    import orchify_webhook
 from orchify.call_chain import CallChain
 from orchify.runtime    import (
     RunSlot, assert_not_on_loop_thread, make_single_input_tool,
-    plan_outgoing_call, prepare_call, set_call_path, wait_for_run,
+    plan_outgoing_call, prepare_call, resolve_run_timeout, set_call_path,
+    wait_for_run,
 )
 from orchify.budget     import Budget
 from orchify.gate       import get_llm_gate, get_llm_rpm, get_run_gate
@@ -173,6 +175,10 @@ class Agent:
         thinking: Literal['disabled', 'enabled', 'auto', 'disable', 'on', 'off', 'true', 'false'] = 'auto',
         effort: Literal['minimal', 'low', 'medium', 'high', 'xhigh'] = 'medium',
         extra_data: Optional[Dict[str, Any]] = None,
+        tool_choice: Optional[Any] = None,
+        parallel_tool_calls: Optional[bool] = None,
+        prompt_cache: bool = False,
+        prompt_cache_key: str = '',
         description: Optional[str] = None,
         pause_timeout: Optional[float] = None,
         approval_timeout: Optional[float] = None,
@@ -218,6 +224,18 @@ class Agent:
             effort (Literal[...]): Reasoning effort forwarded to the provider.
             extra_data (Optional[Dict[str, Any]]): Provider-specific request
                 fields merged into the request.
+            tool_choice (Optional[Any]): Provider-facing tool policy forwarded as
+                ``tool_choice`` (``'auto'``, ``'none'``, ``'required'`` or
+                ``{'type': 'function', 'function': {'name': ...}}``); None leaves
+                the provider default.
+            parallel_tool_calls (Optional[bool]): Forwarded as
+                ``parallel_tool_calls`` for OpenAI-compatible providers; None
+                leaves the provider default.
+            prompt_cache (bool): Ask providers with a prompt cache to bill the
+                repeated prefix at the cache rate. OpenAI receives a derived
+                ``prompt_cache_key``; Anthropic marks the system prompt ephemeral.
+            prompt_cache_key (str): Explicit cache key/group; '' derives one from
+                the system prompt and model id.
             description (Optional[str]): Blurb used by ``as_tool()``; defaults to
                 the first line of ``system_prompt``, then to 'Agent: <name>'.
             pause_timeout (Optional[float]): Seconds a 'control:pause' may park the
@@ -333,6 +351,18 @@ class Agent:
             'effort': effort,
         }
         self.extra_data: Dict[str, Any] = dict(extra_data or {})
+        # Tool policy and prompt-cache hints ride ``extra_data`` because it is
+        # merged into the request body last, so OpenAI-compatible adapters pick
+        # them up without new request plumbing. Anthropic/Gemini strip the keys
+        # they do not understand and map ``prompt_cache`` to their own mechanism.
+        if tool_choice is not None:
+            self.extra_data.setdefault('tool_choice', tool_choice)
+        if parallel_tool_calls is not None:
+            self.extra_data.setdefault('parallel_tool_calls', bool(parallel_tool_calls))
+        if prompt_cache:
+            self.extra_data.setdefault('prompt_cache', True)
+        if prompt_cache_key:
+            self.extra_data.setdefault('prompt_cache_key', prompt_cache_key)
 
         self._call_chain: Optional[CallChain] = None
         self._call_depth: int = 0
@@ -1192,7 +1222,32 @@ class Agent:
         Returns:
             str: The answer the run produced.
         '''
-        return await asyncio.to_thread(self.ask, user_input, timeout=timeout, **kwargs)
+        outcome = await self._arun_and_await_finish(user_input, timeout, **kwargs)
+        return self._outcome_answer(outcome)
+
+    async def _arun_and_await_finish(
+        self,
+        user_input: Union[str, List[Dict[str, Any]]],
+        timeout: Optional[float] = None,
+        **kwargs: Any,
+    ) -> Dict[str, Any]:
+        '''Async twin of ``_run_and_await_finish()``.
+
+        Starts the run synchronously (``run()`` itself never blocks) and awaits
+        the broker's per-run completion event instead of parking a worker thread
+        in ``wait()``. Safe to call on the orchestrator loop thread.
+        '''
+        run_id = self.run(user_input, **kwargs)
+        outcome: Dict[str, Any] = {'run_id': run_id, 'timeout': timeout}
+        try:
+            outcome['finished'] = await orchify_broker.await_run(
+                run_id, resolve_run_timeout(timeout))
+        except asyncio.CancelledError:
+            outcome['finished'] = False
+            raise
+        finally:
+            outcome['event'] = orchify_broker.run_outcome(run_id)
+        return outcome
 
     async def arun(self, user_input: Union[str, List[Dict[str, Any]]], *, timeout: Optional[float] = None, **kwargs: Any) -> str:
         '''Async form of ``run()``: start a run and await its finish.
@@ -1207,7 +1262,7 @@ class Agent:
         Returns:
             str: The ``run_id`` of the finished run.
         '''
-        outcome = await asyncio.to_thread(self._run_and_await_finish, user_input, timeout, **kwargs)
+        outcome = await self._arun_and_await_finish(user_input, timeout, **kwargs)
         self._outcome_answer(outcome)
         return str(outcome.get('run_id', ''))
 
@@ -1296,6 +1351,15 @@ class Agent:
                 e.run_id = e.run_id or run_id
                 e.source = e.source or 'runtime'
                 orchify_broker.emit(e)
+                if e.event_type == 'run:finish':
+                    data = {key: value for key, value in vars(e).items()
+                            if not key.startswith('_') and key != 'source_entity'}
+                    await orchify_webhook.dispatch({
+                        'type': e.event_type,
+                        'run_id': run_id,
+                        'status': 'finished',
+                        'data': data,
+                    })
         except Exception:
             import traceback
             error_text = traceback.format_exc()
@@ -1310,6 +1374,12 @@ class Agent:
                 run_id=run_id,
                 source='runtime',
             ))
+            await orchify_webhook.dispatch({
+                'type': 'agent:abort',
+                'run_id': run_id,
+                'status': 'aborted',
+                'error': error_text,
+            })
         finally:
             if gate_held:
                 run_gate.release()
@@ -2017,9 +2087,18 @@ class Agent:
             loop = asyncio.get_running_loop()
             tasks = []
             completed_results = {}
+            results_meta: Dict[str, Dict[str, Any]] = {}
+            finish_extras: Dict[str, Dict[str, Any]] = {}
+            task_meta: Dict[Any, Tuple[str, str]] = {}
+            parked_stop: Set[str] = set()
 
-            for tool_call in final_status.tool_calls:
+            for index, tool_call in enumerate(final_status.tool_calls):
                 tool_id = tool_call.get('id') or ''
+                if not tool_id:
+                    # Some providers omit ids; tool messages and the parallel
+                    # result map need a stable unique key regardless.
+                    tool_id = f'call_{turn_id}_{index}'
+                    tool_call['id'] = tool_id
                 tool_name = tool_call.get('function', {}).get('name') or ''
                 args_str = tool_call.get('function', {}).get('arguments') or '{}'
 
@@ -2046,15 +2125,7 @@ class Agent:
                     injected = inject_map.get(tool_name)
                 if injected is not None:
                     completed_results[tool_id] = (tool_name, injected)
-                    yield ToolEvent.build_call_finish(
-                        agent_name=self.name,
-                        agent_code=self.code,
-                        turn_id=turn_id,
-                        tool_id=tool_id,
-                        tool_name=tool_name,
-                        result=injected,
-                        turn=step
-                    )
+                    finish_extras[tool_id] = {}
                     continue
 
                 denied = deny_map.get(tool_id)
@@ -2063,15 +2134,7 @@ class Agent:
                 if denied is not None:
                     result = f'[denied] {denied}'
                     completed_results[tool_id] = (tool_name, result)
-                    yield ToolEvent.build_call_finish(
-                        agent_name=self.name,
-                        agent_code=self.code,
-                        turn_id=turn_id,
-                        tool_id=tool_id,
-                        tool_name=tool_name,
-                        result=result,
-                        turn=step
-                    )
+                    finish_extras[tool_id] = {}
                     continue
 
                 tool = self.tools.get(tool_name)
@@ -2081,26 +2144,18 @@ class Agent:
                         yield ev
                     if stop_state['stopped']:
                         stopped = True
+                        parked_stop.add(tool_id)
                         break
                     answer_text = question_result['text']
                     result = answer_text if answer_text else (
                         '[no answer] the user did not answer the question'
                     )
                     completed_results[tool_id] = (tool_name, result)
-                    yield ToolEvent.build_call_finish(
-                        agent_name=self.name,
-                        agent_code=self.code,
-                        turn_id=turn_id,
-                        tool_id=tool_id,
-                        tool_name=tool_name,
-                        result=result,
-                        payload={
-                            'question': question_result['question'],
-                            'answered': bool(answer_text),
-                            'timed_out': bool(question_result['timed_out']),
-                        },
-                        turn=step
-                    )
+                    finish_extras[tool_id] = {
+                        'question': question_result['question'],
+                        'answered': bool(answer_text),
+                        'timed_out': bool(question_result['timed_out']),
+                    }
                     continue
 
                 decision = self.tool_decision(tool, args)
@@ -2108,17 +2163,9 @@ class Agent:
                     reason = decision.reason or 'denied by policy'
                     result = f'[policy denied] {reason}'
                     completed_results[tool_id] = (tool_name, result)
-                    yield ToolEvent.build_call_finish(
-                        agent_name=self.name,
-                        agent_code=self.code,
-                        turn_id=turn_id,
-                        tool_id=tool_id,
-                        tool_name=tool_name,
-                        result=result,
-                        payload={'approved': False, 'denied_by_policy': True,
-                                 'policy': decision.as_dict()},
-                        turn=step
-                    )
+                    finish_extras[tool_id] = {'approved': False,
+                                              'denied_by_policy': True,
+                                              'policy': decision.as_dict()}
                     continue
 
                 if decision.needs_approval and tool is not None:
@@ -2127,21 +2174,16 @@ class Agent:
                         yield ev
                     if stop_state['stopped']:
                         stopped = True
+                        parked_stop.add(tool_id)
                         break
                     if not approval_result['approved']:
                         reason = approval_result['reason'] or 'denied by user'
                         result = f'[approval denied] {reason}'
                         completed_results[tool_id] = (tool_name, result)
-                        yield ToolEvent.build_call_finish(
-                            agent_name=self.name,
-                            agent_code=self.code,
-                            turn_id=turn_id,
-                            tool_id=tool_id,
-                            tool_name=tool_name,
-                            result=result,
-                            payload={'approved': False, 'timed_out': bool(approval_result['timed_out'])},
-                            turn=step
-                        )
+                        finish_extras[tool_id] = {
+                            'approved': False,
+                            'timed_out': bool(approval_result['timed_out']),
+                        }
                         continue
 
                 def run_single_tool(t_tool=tool, t_name=tool_name, t_args=args, t_id=tool_id):
@@ -2186,29 +2228,60 @@ class Agent:
                     async with tool_slots:
                         return await loop.run_in_executor(get_tool_executor(), runner)
 
-                tasks.append(asyncio.ensure_future(submit_tool_call()))
+                task = asyncio.ensure_future(submit_tool_call())
+                task_meta[task] = (tool_id, tool_name)
+                tasks.append(task)
 
-            for future in asyncio.as_completed(tasks):
-                t_id, t_name, result, cached = await future
-                completed_results[t_id] = (t_name, result)
+            if stopped and tasks:
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+                tasks = []
 
-                yield ToolEvent.build_call_finish(
-                    agent_name=self.name,
-                    agent_code=self.code,
-                    turn_id=turn_id,
-                    tool_id=t_id,
-                    tool_name=t_name,
-                    result=result,
-                    payload={'cached': cached},
-                    turn=step
-                )
+            # Poll in short slices so a queued ``control:stop`` also cancels
+            # tools that are still running instead of waiting for them all.
+            pending = set(tasks)
+            while pending:
+                done, pending = await asyncio.wait(
+                    pending, timeout=POLL_INTERVAL,
+                    return_when=asyncio.FIRST_COMPLETED)
+                for future in done:
+                    t_id, t_name = task_meta.get(future, ('', ''))
+                    try:
+                        got_id, got_name, result, cached = future.result()
+                    except Exception as exc:  # noqa: BLE001 - tools must not abort the run
+                        got_id, got_name = t_id, t_name
+                        result, cached = (
+                            f"Error executing tool '{t_name}': {exc}", False)
+                    completed_results[got_id] = (got_name, result)
+                    results_meta[got_id] = {'cached': cached}
+                if pop_feedback({'control:stop'}) is not None:
+                    stopped = True
+                    for task in pending:
+                        task.cancel()
+                    if pending:
+                        await asyncio.gather(*pending, return_exceptions=True)
+                    pending = set()
+                    break
 
             for tool_call in final_status.tool_calls:
                 tool_id = tool_call.get('id') or ''
                 tool_name = tool_call.get('function', {}).get('name') or ''
-                t_name, result = completed_results.get(tool_id, (tool_name, f"Tool '{tool_name}' execution failed."))
+                if tool_id in completed_results:
+                    t_name, result = completed_results[tool_id]
+                elif stopped:
+                    t_name, result = tool_name, 'Run stopped before this tool finished.'
+                else:
+                    t_name, result = tool_name, f"Tool '{tool_name}' execution failed."
                 result, truncation = self._shape_tool_result(
                     t_name or tool_name, tool_id, result, run_id)
+
+                payload = dict(finish_extras.get(tool_id) or {})
+                payload.update(results_meta.get(tool_id) or {})
+                if truncation:
+                    payload.update({'truncated': True,
+                                    'original_chars': truncation.get('original_chars', 0),
+                                    'path': truncation.get('path', '')})
 
                 working_messages.append({
                     'role': 'tool',
@@ -2216,19 +2289,20 @@ class Agent:
                     'name': tool_name,
                     'content': result
                 })
-                if truncation:
-                    yield ToolEvent.build_call_finish(
-                        agent_name=self.name,
-                        agent_code=self.code,
-                        turn_id=turn_id,
-                        tool_id=tool_id,
-                        tool_name=t_name or tool_name,
-                        result=result,
-                        payload={'truncated': True,
-                                 'original_chars': truncation.get('original_chars', 0),
-                                 'path': truncation.get('path', '')},
-                        turn=step
-                    )
+                if tool_id in parked_stop:
+                    # A stop while parked on ask_user/approval resolves the run,
+                    # not the tool call: no finish event for the parked call.
+                    continue
+                yield ToolEvent.build_call_finish(
+                    agent_name=self.name,
+                    agent_code=self.code,
+                    turn_id=turn_id,
+                    tool_id=tool_id,
+                    tool_name=t_name or tool_name,
+                    result=result,
+                    payload=payload,
+                    turn=step
+                )
 
             if stopped:
                 break

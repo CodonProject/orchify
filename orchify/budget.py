@@ -4,13 +4,10 @@ import os
 import threading
 from typing import Any, Dict, List, Optional
 
+from orchify.models import PRICES
 
-DEFAULT_PRICE_TABLE: Dict[str, Dict[str, float]] = {
-    'gpt-4o-mini': {'prompt': 0.15, 'completion': 0.60, 'cache_hit': 0.075},
-    'gpt-4o': {'prompt': 2.50, 'completion': 10.00, 'cache_hit': 1.25},
-    'deepseek-chat': {'prompt': 0.27, 'completion': 1.10, 'cache_hit': 0.07},
-    'deepseek-reasoner': {'prompt': 0.55, 'completion': 2.19, 'cache_hit': 0.14},
-}
+
+DEFAULT_PRICE_TABLE: Dict[str, Dict[str, float]] = PRICES
 
 
 @dataclass
