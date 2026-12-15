@@ -18,6 +18,12 @@ Attributes:
 '''
 
 from orchify.plugins.context import ContextWindowPlugin, TrimResult
+from orchify.plugins.compaction import (
+    CompactionError,
+    CompactionPlugin,
+    CompactionResult,
+)
 from orchify.plugins.cost import CostPlugin
 
-__all__ = ['ContextWindowPlugin', 'CostPlugin', 'TrimResult']
+__all__ = ['CompactionError', 'CompactionPlugin', 'CompactionResult',
+           'ContextWindowPlugin', 'CostPlugin', 'TrimResult']

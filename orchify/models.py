@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from typing import Dict, Optional
 
 __all__ = ['ModelInfo', 'MODELS', 'PRICES', 'lookup', 'is_reasoning',
-           'supports_prompt_cache', 'price_for']
+           'supports_prompt_cache', 'context_window_for', 'price_for']
 
 
 @dataclass(frozen=True)
@@ -26,6 +26,7 @@ class ModelInfo:
         vision (bool): Accepts image parts.
         json_schema (bool): Supports strict JSON-schema structured output.
         prompt_cache (bool): Provider bills repeat prefixes at a cache rate.
+        context_window (int): Total input-token window; 0 when unknown.
         max_output (int): Output-token ceiling; 0 when unknown.
     """
 
@@ -33,6 +34,7 @@ class ModelInfo:
     vision: bool = False
     json_schema: bool = False
     prompt_cache: bool = False
+    context_window: int = 0
     max_output: int = 0
 
 
@@ -57,29 +59,35 @@ PRICES: Dict[str, Dict[str, float]] = {
 #: Longest-prefix match wins, so ordered roughly specific -> generic.
 MODELS: Dict[str, ModelInfo] = {
     'gpt-4o-mini': ModelInfo(vision=True, json_schema=True, prompt_cache=True,
-                             max_output=16384),
+                             context_window=128000, max_output=16384),
     'gpt-4o': ModelInfo(vision=True, json_schema=True, prompt_cache=True,
-                        max_output=16384),
+                        context_window=128000, max_output=16384),
     'o1': ModelInfo(reasoning=True, vision=True, json_schema=True,
-                    prompt_cache=True, max_output=100000),
+                    prompt_cache=True, context_window=200000, max_output=100000),
     'o3-mini': ModelInfo(reasoning=True, json_schema=True, prompt_cache=True,
-                         max_output=100000),
+                         context_window=200000, max_output=100000),
     'o3': ModelInfo(reasoning=True, vision=True, json_schema=True,
-                    prompt_cache=True, max_output=100000),
+                    prompt_cache=True, context_window=200000, max_output=100000),
     'o4-mini': ModelInfo(reasoning=True, vision=True, json_schema=True,
-                         prompt_cache=True, max_output=100000),
+                         prompt_cache=True, context_window=200000,
+                         max_output=100000),
     'deepseek-chat': ModelInfo(json_schema=True, prompt_cache=True,
-                               max_output=8192),
+                               context_window=64000, max_output=8192),
     'deepseek-reasoner': ModelInfo(reasoning=True, json_schema=True,
-                                   prompt_cache=True, max_output=65536),
-    'claude-3-5-sonnet': ModelInfo(vision=True, prompt_cache=True, max_output=8192),
-    'claude-3-7-sonnet': ModelInfo(vision=True, prompt_cache=True, max_output=64000),
-    'claude-sonnet-4': ModelInfo(vision=True, prompt_cache=True, max_output=64000),
-    'claude-opus-4': ModelInfo(vision=True, prompt_cache=True, max_output=32000),
+                                   prompt_cache=True, context_window=64000,
+                                   max_output=65536),
+    'claude-3-5-sonnet': ModelInfo(vision=True, prompt_cache=True,
+                                   context_window=200000, max_output=8192),
+    'claude-3-7-sonnet': ModelInfo(vision=True, prompt_cache=True,
+                                   context_window=200000, max_output=64000),
+    'claude-sonnet-4': ModelInfo(vision=True, prompt_cache=True,
+                                 context_window=200000, max_output=64000),
+    'claude-opus-4': ModelInfo(vision=True, prompt_cache=True,
+                               context_window=200000, max_output=32000),
     'gemini-2.5-pro': ModelInfo(vision=True, json_schema=True, prompt_cache=True,
-                                max_output=65536),
+                                context_window=1048576, max_output=65536),
     'gemini-2.5-flash': ModelInfo(vision=True, json_schema=True, prompt_cache=True,
-                                  max_output=65536),
+                                  context_window=1048576, max_output=65536),
 }
 
 
@@ -146,3 +154,17 @@ def price_for(model: Optional[str]) -> Optional[Dict[str, float]]:
         if key in name:
             return dict(PRICES[key])
     return None
+
+
+def context_window_for(model: Optional[str]) -> int:
+    """Return the model's input-token window, or 0 when unknown.
+
+    Args:
+        model (Optional[str]): Model id such as ``'claude-sonnet-4'``.
+
+    Returns:
+        int: The registry's advisory input window. Callers that need a hard
+        limit should treat 0 as "must be configured explicitly".
+    """
+    info = lookup(model)
+    return int(info.context_window) if info is not None else 0

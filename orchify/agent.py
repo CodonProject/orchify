@@ -1331,6 +1331,7 @@ class Agent:
                         },
                         'runs': [],
                         'stopped': True,
+                        'stop_reason': 'stopped',
                         'overridden': False,
                         'answer': '',
                         'budget': None,
@@ -1439,6 +1440,7 @@ class Agent:
                 working_messages[:] = system + rest[:keep]
 
         stopped = False
+        stop_reason = ''
         override_content: Optional[str] = None
         last_answer: str = ''
         req_overrides: Dict[str, Any] = {}
@@ -2082,7 +2084,12 @@ class Agent:
                 yield budget_now
                 break
 
-            if not final_status.tool_calls: break
+            if not final_status.tool_calls:
+                stop_reason = (
+                    'length' if final_status.finish_reason == 'length'
+                    else 'answer'
+                )
+                break
 
             loop = asyncio.get_running_loop()
             tasks = []
@@ -2321,6 +2328,14 @@ class Agent:
         self._checkpoint_step(run_id, executed_step, working_messages)
 
         self.last_answer = last_answer
+        if budget_result['exceeded']:
+            stop_reason = 'budget'
+        elif stopped:
+            stop_reason = 'stopped'
+        elif override_content is not None:
+            stop_reason = 'override'
+        elif not stop_reason:
+            stop_reason = 'max_steps'
         yield RuntimeEvent(
             agent_name=self.name,
             agent_code=self.code,
@@ -2331,6 +2346,7 @@ class Agent:
                 'usage': accumulated_usage,
                 'runs': runs,
                 'stopped': stopped,
+                'stop_reason': stop_reason,
                 'overridden': override_content is not None,
                 'answer': last_answer,
                 'budget': {

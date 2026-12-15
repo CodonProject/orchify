@@ -44,6 +44,8 @@ A Python framework for building LLM-powered AI agent orchestration systems.
 - [Tool Result Truncation](#tool-result-truncation)
 - [Summarizing Context](#summarizing-context)
 - [Sub-agent Delegation](#sub-agent-delegation)
+- [Coding Harness](#coding-harness)
+- [General Harness Profiles](#general-harness-profiles)
 - [Structured Output](#structured-output)
 - [Tool Sandbox](#tool-sandbox)
 - [Global Manager](#global-manager)
@@ -1316,6 +1318,187 @@ lead.ask('Research the three vendors and write one comparison table.')
 * `require_approval=True` routes the delegate tool through the approval pool;
   `tool_name='subtask'` renames it.
 
+## Coding Harness
+
+`orchify.harness` is the optional harness layer on top of the core runtime.
+Its substrate is domain-neutral: a workspace/artifact boundary, permission
+policies, task descriptors and verifiers, durable `Session`s, compaction with
+pinned constraints, evaluation records, and a Lead + Worker `Team`. It ships
+with a `coding` profile (the default) and a `research` profile; the generic
+interfaces are described under [General Harness Profiles](#general-harness-profiles).
+The harness does not replace the core `Agent` loop, `ToolPolicy`, approval
+pool or persistence; it composes them.
+
+```python
+from orchify.harness import Session
+
+with Session('.', permission='workspace_write') as session:  # llm=None reads env config
+    result = session.ask('Find the failing test and fix it.')
+    print(result.answer)
+    print(result.stop_reason, result.usage)
+```
+
+The `llm` argument is optional: when omitted, the same environment/provider
+setup as `Agent.from_env` is used. Pass a configured client to reuse one
+provider instance across sessions and teams.
+
+Tools and permissions:
+
+The examples in this section use the default `coding` profile. `Session(profile=...)`
+and `Team(profile=...)` select another profile; use `permission=None` when a
+profile manages its own policy (the research profile does).
+
+* `Session.permission` is one of:
+  * `read_only` — `read_file`, `glob`, `grep`;
+  * `workspace_write` (default) — reads plus `write_file` / `edit_file`, no shell;
+  * `full_access` — adds `run_command`. Commands run with the local user
+    account and can reach paths outside the workspace; this is not an OS
+    sandbox.
+* Additional tools can be passed as `extra_tools`; under a preset they must be
+  named in `allow_tools` (`full_access` allows attached tools). Unknown or
+  unlisted tools are denied.
+* File tools are confined to the workspace root and cannot access `.git` or
+  the session state directory. Writes use atomic replace and preserve CRLF.
+* `PermissionPolicy` / `PermissionRule` expose custom allow/ask/deny rules
+  with optional path scopes. Rules are enforced in code before every call and
+  again inside the workspace when the effect is applied. An `ask` decision is
+  rejected immediately unless an `approver` callable is supplied.
+* `approver(request)` receives an `ApprovalRequest` and returns `True` /
+  `False` for tools or a string for ask-user questions. Without it,
+  approval-required calls fail closed.
+
+Lifecycle:
+
+* `Session.ask(user_input, *, max_steps=..., timeout=...)` runs one Agent run
+  under a session lock and returns a `SessionResult` (`answer`, `task`,
+  `profile`, `profile_version`, `verification`, `stop_reason`, `steps`, `usage`,
+  `budget`). `ask` also accepts a `TaskSpec`; `Session.eval_record(result)`
+  returns the self-describing evaluation record.
+* `resume=True` restores the newest completed-step checkpoint for the
+  workspace/session and refreshes the system prompt; in-flight tool effects
+  are never replayed.
+* State defaults to `~/.orchify/harness/<project-hash>/<session-id>`
+  (`ORCHIFY_HARNESS_STATE` overrides the root). Events and checkpoints use the
+  core `EventStore` and `CheckpointStore` formats.
+* Each session installs its own `CompactionPlugin`; permission text and the
+  current task are pinned so compaction cannot drop them. `close()` / the
+  context manager releases its hooks, middleware and event buffers.
+
+Team:
+
+```python
+from orchify.harness import Role, Team
+
+with Team('.', roles=[Role('reviewer', 'Review the change', max_steps=20)]) as team:
+    result = team.ask('Find the riskiest regression and explain it.')
+    print(result.answer)
+```
+
+* The Lead gets a `delegate(role, task)` tool; by default every worker is a
+  fresh `read_only` Session that sees only the task and its role instructions.
+  Workers cannot ask questions or delegate further.
+* Pass `profile` / `profile_config` for the Lead and `worker_profile` /
+  `worker_profile_config` for workers. A profile can supply its own tools and
+  policy; `permission=None` lets it do so.
+* Coding write workers require `isolation='copy'` or `isolation='worktree'`
+  and `worker_permission='workspace_write'` (or `'full_access'`). `copy` gives
+  each worker a separate workspace copy. `worktree` requires the workspace to
+  be the git repository root and creates a detached worktree mirroring the
+  current files (including uncommitted changes). Changed paths are merged
+  serially by the Lead and a conflict aborts the merge without writing
+  anything. This is filesystem-level isolation, not an OS sandbox. The
+  shared-write claim protocol is intentionally not implemented.
+* `team.delegate(role, task)` runs a worker directly and returns a structured
+  `WorkerResult`.
+* Workers are transient and each result carries run id, usage, budget and
+  duration. Team-level `max_workers`, `max_worker_calls`, `worker_timeout` and
+  optional token/USD/time budgets are enforced; parallel workers receive the
+  remaining team budget when they start. `Team` is not `Group`: it does not
+  share mutable memory; worker writes only reach the workspace through the
+  isolated merge path.
+* Use `Team.close()` or a `with` block.
+
+The harness tests are fully offline (`FakeLLM`) and live in
+`tests/test_harness_contracts.py`, `tests/test_harness_core.py`,
+`tests/test_harness_session.py`, `tests/test_harness_team.py`,
+`tests/test_harness_research.py` and `tests/test_harness_p3.py`.
+
+## General Harness Profiles
+
+A `Profile` turns the generic substrate into a task family. It supplies tools,
+a system prompt, permissions, context policy, an artifact store, a verifier,
+task-pressure defaults and worker settings. `Session` and `Team` resolve a
+profile object or a built-in name through `profile` / `worker_profile`; the
+`coding` profile remains the default, so existing examples are unchanged.
+Profiles live in `orchify.harness.profiles`.
+
+`TaskSpec` gives a run an explicit goal, deliverable, constraints, acceptance
+criteria and pressure tags. Pass it as the prompt or with `task=`.
+`SessionResult` carries the task, profile version and verifier result.
+
+```python
+from orchify.harness import Session, TaskSpec
+
+task = TaskSpec(
+    goal='Fix the failing token test',
+    deliverable='A passing test run and the changed source file',
+    acceptance=('pytest tests/test_tokens.py passes',),
+)
+with Session('.', permission='workspace_write') as session:
+    result = session.ask(task)
+    print(result.answer, result.verification)
+```
+
+A `Verifier` implements `verify(context) -> VerificationResult`. Results carry
+`passed` / `failed` / `unknown` / `unverified`; when a profile has no verifier
+the result is explicit `unverified`, not assumed success. The research profile
+ships `ResearchCitationVerifier`, which checks report sections, citation ids,
+source provenance and digests. It is a mechanical citation check, not a claim
+that the cited facts are true.
+
+Artifacts use `WorkspaceArtifactStore` (`session.artifacts`, stored under
+`.orchify/artifacts/` with provenance in `index.jsonl`). `Session.eval_record()`
+returns an `EvalRecord` describing the model/provider, profile version and
+config, visible tools, policy, context policy, budgets, stop reason, verification
+outcome and artifact provenance.
+
+Research runs against an injected search provider and fetch provider; no search
+vendor is hard-coded. Search providers implement
+`search(query, *, limit)` and fetch providers implement `fetch(url, *, timeout)`;
+`HttpFetchProvider` is provided with URL validation, redirect limits, timeouts
+and a response size cap (web content remains untrusted data). The six research
+tools are `search`, `fetch_url`, `read_source`, `list_sources`, `save_note` and
+`save_report`; fetched sources, notes and reports are artifacts with provenance.
+The profile exposes no shell.
+
+```python
+from orchify.harness import Session
+from orchify.harness.profiles import ResearchProfile
+from orchify.harness.profiles.research import HttpFetchProvider
+
+profile = ResearchProfile(MySearchProvider(), HttpFetchProvider())
+with Session('.', profile=profile) as session:
+    result = session.ask('What changed in the latest release notes?')
+    print(result.answer, result.verification)
+```
+
+`ResearchWorkflow` runs a planning Lead, section workers that only write notes,
+deterministic draft assembly, and an editor that writes the report; the report
+is then checked by the citation verifier. Pass `sections=...` to skip planning.
+
+```python
+from orchify.harness import ResearchWorkflow
+
+with ResearchWorkflow('.', search_provider=search, fetch_provider=fetch) as workflow:
+    outcome = workflow.run('What are the main X risks?', sections=['Evidence', 'Risks'])
+    print(outcome.result.answer, outcome.report.id if outcome.report else None)
+```
+
+Section workers use `ResearchProfile(include_reports=False)` and cannot write
+the report; only the editor can. The shared-write claim protocol and real-model
+comparative benchmarks are not part of this version. See the
+[roadmap](docs/general-harness-roadmap.md) for the design and open items.
+
 ## Structured Output
 
 Json-mode plus a retry loop when the model breaks the contract:
@@ -1539,12 +1722,22 @@ python tests/test_summarize.py
 python tests/test_delegation.py
 python tests/test_structured.py
 python tests/test_sandbox.py
+python tests/test_compaction.py
+python tests/test_process.py
+python tests/test_models.py
+python tests/test_stop_reason.py
+python tests/test_harness_core.py
+python tests/test_harness_session.py
+python tests/test_harness_team.py
+python tests/test_harness_contracts.py
+python tests/test_harness_research.py
+python tests/test_harness_p3.py
 ```
 
 The suite is fully offline: a scripted fake LLM stands in for the provider, and
 the MCP tests start a real (but local, inline) MCP server over stdio or mount the
 streamable-HTTP transport in-process.
-409 tests, no network — the four pause points (including mid-stream and the last
+505 tests, no network — the four pause points (including mid-stream and the last
 step), the lost-resume race, stop-while-parked, approval approve/reject/timeout,
 run/turn identity, group member handles and the voting tally, the per-instance
 run guard (`allow_concurrent_runs`), run-completion handles and their reuse,

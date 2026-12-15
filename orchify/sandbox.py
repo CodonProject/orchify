@@ -29,7 +29,6 @@ import inspect
 import json
 import os
 import queue
-import signal
 import subprocess
 import sys
 import tempfile
@@ -38,47 +37,9 @@ import threading
 import types
 from typing import Any, Callable, Dict, Optional, Tuple
 
+from orchify.process import detach_kwargs, kill_tree, minimal_env
 from orchify.tool import Tool
 
-
-def _detach_kwargs() -> Dict[str, Any]:
-    '''Popen kwargs that put the child in its own group, so a kill reaps its tree.'''
-    if os.name == 'nt':
-        flags = getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0)
-        return {'creationflags': flags} if flags else {}
-    return {'start_new_session': True}
-
-
-def _kill_tree(process: subprocess.Popen) -> None:
-    '''Kill the child and every process it spawned.'''
-    if process.poll() is not None:
-        return
-    if os.name == 'nt' and getattr(process, 'pid', None):
-        try:
-            subprocess.run(['taskkill', '/F', '/T', '/PID', str(process.pid)],
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                           timeout=5)
-            return
-        except Exception:
-            pass
-        try:
-            process.kill()
-        except Exception:
-            pass
-        return
-    killpg = getattr(os, 'killpg', None)
-    getpgid = getattr(os, 'getpgid', None)
-    signal_kill = getattr(signal, 'SIGKILL', signal.SIGTERM)
-    try:
-        if killpg is None or getpgid is None:
-            process.kill()
-        else:
-            killpg(getpgid(process.pid), signal_kill)
-    except Exception:
-        try:
-            process.kill()
-        except Exception:
-            pass
 
 #: Default cap on the text a sandboxed call may return, in characters.
 DEFAULT_MAX_OUTPUT = 100000
@@ -245,17 +206,6 @@ def _function_source(func: Callable[..., Any]) -> str:
     return (imports + '\n' + body) if imports else body
 
 
-def _child_env() -> Dict[str, str]:
-    '''Minimal environment for the child: no secrets, only what imports need.'''
-    env: Dict[str, str] = {}
-    for key in ('PATH', 'SYSTEMROOT', 'SYSTEMDRIVE', 'WINDIR', 'TEMP', 'TMP',
-                'LANG', 'LC_ALL'):
-        value = os.environ.get(key)
-        if value:
-            env[key] = value
-    return env
-
-
 def _read_capped(stream: Any, limit: int) -> Tuple[bytes, bool]:
     '''Read ``stream`` to the end, keeping at most ``limit`` bytes.
 
@@ -324,8 +274,8 @@ def run_sandboxed(
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             cwd=directory,
-            env=_child_env(),
-            **_detach_kwargs(),
+            env=minimal_env(),
+            **detach_kwargs(),
         )
         collected: Dict[str, Tuple[bytes, bool]] = {}
 
@@ -346,7 +296,7 @@ def run_sandboxed(
         try:
             returncode = process.wait(timeout=max(0.1, float(timeout)))
         except subprocess.TimeoutExpired as exc:
-            _kill_tree(process)
+            kill_tree(process)
             process.wait()
             raise SandboxTimeout(
                 'sandboxed %s did not finish within %ss' % (name, timeout)) from exc
@@ -422,10 +372,10 @@ class Sandbox:
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             cwd=self._child_directory(),
-            env=_child_env(),
+            env=minimal_env(),
             text=True,
             bufsize=1,
-            **_detach_kwargs(),
+            **detach_kwargs(),
         )
         threading.Thread(target=self._pump, args=(self._proc, self._responses),
                          name='OrchifySandboxWorker', daemon=True).start()
@@ -454,7 +404,7 @@ class Sandbox:
         self._proc = None
         if process is not None:
             try:
-                _kill_tree(process)
+                kill_tree(process)
             except Exception:
                 pass
             try:
@@ -570,4 +520,3 @@ def sandbox_tool(func: Callable[..., Any], *, timeout: float = 10.0,
     '''
     return Sandbox(timeout=timeout, workdir=workdir, keep_workdir=keep_workdir,
                    max_output=max_output).tool(func, **tool_kwargs)
-

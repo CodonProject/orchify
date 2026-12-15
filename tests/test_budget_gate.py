@@ -223,6 +223,7 @@ def test_run_gate_stop_while_queued_finishes_cleanly():
         assert wait_until(lambda: len(rec.of('run:finish')) >= 1, 8.0), rec.types()
         payload = rec.of('run:finish')[0].payload
         assert payload['stopped'] is True, payload
+        assert payload['stop_reason'] == 'stopped', payload
         assert payload['total_steps'] == 0, payload
         assert payload['budget'] is None, payload
 

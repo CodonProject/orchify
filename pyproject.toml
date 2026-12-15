@@ -54,7 +54,13 @@ orchify = "orchify.cli:main"
 Homepage = "https://github.com/YizhouLi/orchify"
 
 [tool.setuptools]
-packages = ["orchify", "orchify.llm", "orchify.plugins"]
+packages = [
+    "orchify",
+    "orchify.llm",
+    "orchify.plugins",
+    "orchify.harness",
+    "orchify.harness.profiles",
+]
 
 [tool.setuptools.package-data]
 orchify = ["py.typed"]

@@ -13,8 +13,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from orchify.agent import Agent
 from orchify.llm.openai import OpenAICompat
-from orchify.models import (MODELS, PRICES, is_reasoning, lookup, price_for,
-                            supports_prompt_cache)
+from orchify.models import (MODELS, PRICES, context_window_for, is_reasoning,
+                            lookup, price_for, supports_prompt_cache)
 from orchify.testing import FakeLLM
 
 
@@ -39,6 +39,11 @@ def test_registry_resolves_families_and_prices():
     assert price_for('mystery-model') is None
     # Every priced family also has a capability entry.
     assert all(any(key in name for key in MODELS) for name in PRICES)
+
+    assert lookup('claude-sonnet-4-20250514').context_window == 200000
+    assert context_window_for('gpt-4o-mini-2024-07-18') == 128000
+    assert context_window_for('gemini-2.5-pro') == 1048576
+    assert context_window_for('mystery-model') == 0
 
 
 def test_openai_payload_reasoning_prompt_cache_and_json_schema():
