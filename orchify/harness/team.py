@@ -33,7 +33,12 @@ from orchify.tool import Tool
 from orchify.harness.claims import ResultEnvelope, merge_envelopes
 from orchify.harness.eval import EvalRecord
 from orchify.harness.session import Session, SessionBusy, SessionResult
-from orchify.harness.verifier import VerificationResult
+from orchify.harness.task import TaskSpec
+from orchify.harness.verifier import (
+    FunctionVerifier,
+    VerificationContext,
+    VerificationResult,
+)
 from orchify.harness.workspace import Workspace
 from orchify.harness.isolation import (
     IsolationError,
@@ -104,6 +109,7 @@ class WorkerResult:
     duration: float = 0.0
     changed_paths: List[str] = field(default_factory=list)
     verification: Optional[VerificationResult] = None
+    merge_verification: Optional[VerificationResult] = None
     envelope: Optional[ResultEnvelope] = None
 
     def as_dict(self) -> Dict[str, Any]:
@@ -125,6 +131,11 @@ class WorkerResult:
             'verification': (
                 self.verification.as_dict()
                 if self.verification is not None
+                else None
+            ),
+            'merge_verification': (
+                self.merge_verification.as_dict()
+                if self.merge_verification is not None
                 else None
             ),
             'envelope': (
@@ -300,6 +311,12 @@ class Team:
             gives it a detached git worktree mirroring the current files.
             Changed paths are merged back only when they do not conflict with
             changes in the original workspace.
+        merge_verifier: Optional verifier object (or callable) run against the
+            Lead workspace after an isolated worker's changes are merged.
+        require_merge_verification: When true, a merged worker result is only
+            ``ok`` if its merge verifier returns ``passed``.  Failed and
+            inconclusive runs become ``merge_verification_failed`` and
+            ``merge_unverified`` respectively.
         max_workers: Maximum concurrently running workers.
         worker_timeout: Per-delegated-task timeout in seconds.
         max_worker_calls: Maximum number of delegated tasks for this Team.
@@ -313,7 +330,8 @@ class Team:
         compaction: Enable the per-Session compaction plugin (Lead and workers).
         prompt_cache: Enable prompt cache hints on the Lead and workers.
         budget_tokens: Optional Team-lifetime token budget across Lead and
-            workers.  Workers receive the remaining budget at start.
+            workers.  Worker delegations are serialized while a Team budget is
+            configured so workers cannot oversubscribe the shared budget.
         budget_usd: Optional Team-lifetime USD budget across Lead and workers.
         budget_seconds: Optional Team-lifetime time budget across Lead and
             workers, measured from Team construction.
@@ -337,6 +355,8 @@ class Team:
         isolation: str = 'none',
         worker_specs: Optional[Mapping[str, Union[WorkerSpec, Mapping[str, Any]]]] = None,
         require_worker_verification: bool = False,
+        merge_verifier: Optional[Any] = None,
+        require_merge_verification: bool = False,
         max_workers: int = 4,
         worker_timeout: float = 600.0,
         max_worker_calls: int = 32,
@@ -392,6 +412,18 @@ class Team:
             worker_profile_config, Mapping
         ):
             raise TeamError('worker_profile_config must be a mapping or None')
+        if merge_verifier is not None and not callable(merge_verifier):
+            if not callable(getattr(merge_verifier, 'verify', None)):
+                raise TeamError(
+                    'merge_verifier must be callable or provide verify(context)'
+                )
+        elif merge_verifier is not None and not callable(
+            getattr(merge_verifier, 'verify', None)
+        ):
+            merge_verifier = FunctionVerifier(
+                merge_verifier,
+                name=str(getattr(merge_verifier, '__name__', '') or 'merge'),
+            )
         effective_profile = worker_profile if worker_profile is not None else profile
         worker_profile_label = _profile_label(effective_profile)
         if isolation == 'none' and worker_permission in (
@@ -435,6 +467,8 @@ class Team:
         self.worker_permission = worker_permission
         self.isolation = isolation
         self.require_worker_verification = bool(require_worker_verification)
+        self.require_merge_verification = bool(require_merge_verification)
+        self._merge_verifier = merge_verifier
         for role_name, spec in self.worker_specs.items():
             permission = (
                 spec.permission
@@ -671,6 +705,11 @@ class Team:
             verification = lead_result.verification.as_dict()
         elif self.results and self.results[-1].verification is not None:
             verification = self.results[-1].verification.as_dict()
+        merge_verification = None
+        for item in reversed(self.results):
+            if item.merge_verification is not None:
+                merge_verification = item.merge_verification.as_dict()
+                break
         worker_meta = [
             {
                 'session_id': item.session_id,
@@ -679,6 +718,11 @@ class Team:
                 'verification': (
                     item.verification.as_dict()
                     if item.verification is not None
+                    else None
+                ),
+                'merge_verification': (
+                    item.merge_verification.as_dict()
+                    if item.merge_verification is not None
                     else None
                 ),
             }
@@ -709,6 +753,7 @@ class Team:
             },
             cost_usd=usage['cost_usd'],
             verification=verification,
+            merge_verification=merge_verification,
             claim_counts=envelope.claim_counts() if envelope is not None else {},
             evidence_count=len(envelope.evidence) if envelope is not None else 0,
             conflict_count=len(envelope.conflicts) if envelope is not None else 0,
@@ -805,6 +850,7 @@ class Team:
         baseline: Optional[Dict[str, str]] = None
         isolated_root: Optional[str] = None
         worktree_created = False
+        merged = False
         try:
             if role_isolation in ('copy', 'worktree'):
                 with self.workspace.read_lock():
@@ -961,6 +1007,7 @@ class Team:
                                 baseline,
                                 worker_workspace,
                             )
+                        merged = True
                     except MergeConflict as exc:
                         result.status = 'conflict'
                         result.error = str(exc)
@@ -977,8 +1024,72 @@ class Team:
                     except Exception:
                         pass
                 shutil.rmtree(isolated_root, ignore_errors=True)
+        if merged:
+            self._verify_merge(result, role, task, role_isolation)
         self._append_result(result)
         return result
+
+    def _verify_merge(
+        self,
+        result: WorkerResult,
+        role: str,
+        task: str,
+        isolation: str,
+    ) -> None:
+        '''Optionally verify the merged workspace after an isolated worker.'''
+        verifier = self._merge_verifier
+        if verifier is None:
+            if not self.require_merge_verification:
+                return
+            outcome = VerificationResult.unverified(
+                'no merge verifier configured',
+                verifier='merge',
+            )
+        else:
+            name = str(getattr(verifier, 'name', '') or 'merge')
+            context = VerificationContext(
+                task=TaskSpec(
+                    goal=task,
+                    metadata={'role': role, 'phase': 'merge'},
+                ),
+                workspace=self.workspace,
+                artifacts=self.lead.artifacts,
+                result=result,
+                session_id=result.session_id,
+                run_id=result.run_id,
+                profile=self.lead.profile_name,
+                profile_version=self.lead.profile_version,
+                metadata={
+                    'phase': 'merge',
+                    'role': role,
+                    'team_id': self.team_id,
+                    'isolation': isolation,
+                    'changed_paths': list(result.changed_paths),
+                },
+            )
+            try:
+                outcome = verifier.verify(context)
+            except Exception as exc:
+                outcome = VerificationResult.unknown(
+                    f'merge verifier failed: {type(exc).__name__}: {exc}',
+                    verifier=name,
+                )
+            if not isinstance(outcome, VerificationResult):
+                outcome = VerificationResult.unknown(
+                    'merge verifier returned an invalid result',
+                    verifier=name,
+                )
+        result.merge_verification = outcome
+        if not self.require_merge_verification or outcome.status == 'passed':
+            return
+        if outcome.status == 'failed':
+            result.status = 'merge_verification_failed'
+            result.error = 'merged workspace verification failed'
+        else:
+            result.status = 'merge_unverified'
+            result.error = 'merged workspace is not verified'
+        if outcome.feedback:
+            result.error += f': {outcome.feedback}'
 
     def close(self) -> None:
         '''Close the Lead Session. Safe to call more than once.'''

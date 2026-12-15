@@ -27,6 +27,7 @@ class EvalRecord:
     usage: Dict[str, Any] = field(default_factory=dict)
     cost_usd: Optional[float] = None
     verification: Optional[Dict[str, Any]] = None
+    merge_verification: Optional[Dict[str, Any]] = None
     claim_counts: Dict[str, int] = field(default_factory=dict)
     evidence_count: int = 0
     conflict_count: int = 0
@@ -60,6 +61,11 @@ class EvalRecord:
             'verification': (
                 dict(self.verification)
                 if self.verification is not None
+                else None
+            ),
+            'merge_verification': (
+                dict(self.merge_verification)
+                if self.merge_verification is not None
                 else None
             ),
             'claim_counts': dict(self.claim_counts),

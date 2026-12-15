@@ -13,6 +13,7 @@ from orchify.harness import (
     ResearchWorkflow,
     Team,
     TeamError,
+    VerificationResult,
     Workspace,
     WorkspaceArtifactStore,
 )
@@ -151,6 +152,104 @@ def test_team_copy_isolation_merges_worker_changes(tmp_path):
         assert len(team.results) == 1
         assert team.results[0].status == 'ok'
         assert team.results[0].changed_paths == ['worker.txt']
+    finally:
+        team.close()
+
+
+def test_team_merge_verifier_records_and_passes(tmp_path):
+    repo = _repo(tmp_path)
+    seen = []
+
+    def merge_verifier(context):
+        seen.append(context)
+        return VerificationResult.passed(verifier='merge-check')
+
+    llm = FakeLLM([
+        [final('', tool_calls=[tool_call(
+            'delegate',
+            json.dumps({'role': 'worker', 'task': 'write worker.txt'}),
+            call_id='del-merge',
+        )])],
+        [final('', tool_calls=[tool_call(
+            'write_file',
+            json.dumps({'path': 'worker.txt', 'content': 'from worker\n'}),
+        )])],
+        [final('worker done')],
+        [final('lead done')],
+    ])
+    team = Team(
+        repo,
+        llm,
+        team_id='team-merge-verify',
+        state_dir=str(tmp_path / 'state'),
+        isolation='copy',
+        worker_permission='workspace_write',
+        max_workers=1,
+        compaction=False,
+        prompt_cache=False,
+        merge_verifier=merge_verifier,
+        require_merge_verification=True,
+    )
+    try:
+        result = team.ask('have a worker write worker.txt')
+        assert result.answer == 'lead done'
+        worker = team.results[0]
+        assert worker.status == 'ok'
+        assert worker.changed_paths == ['worker.txt']
+        assert worker.merge_verification is not None
+        assert worker.merge_verification.status == 'passed'
+        assert seen[0].metadata['phase'] == 'merge'
+        assert seen[0].metadata['role'] == 'worker'
+        assert seen[0].metadata['changed_paths'] == ['worker.txt']
+        assert seen[0].workspace.root == repo.resolve()
+        record = team.eval_record()
+        assert record.merge_verification is not None
+        assert record.merge_verification['status'] == 'passed'
+        assert record.merge_verification['verifier'] == 'merge-check'
+    finally:
+        team.close()
+
+
+def test_team_merge_verifier_failure_marks_worker(tmp_path):
+    repo = _repo(tmp_path)
+    llm = FakeLLM([
+        [final('', tool_calls=[tool_call(
+            'delegate',
+            json.dumps({'role': 'worker', 'task': 'write worker.txt'}),
+            call_id='del-merge-fail',
+        )])],
+        [final('', tool_calls=[tool_call(
+            'write_file',
+            json.dumps({'path': 'worker.txt', 'content': 'from worker\n'}),
+        )])],
+        [final('worker done')],
+        [final('lead done')],
+    ])
+    team = Team(
+        repo,
+        llm,
+        team_id='team-merge-fail',
+        state_dir=str(tmp_path / 'state'),
+        isolation='copy',
+        worker_permission='workspace_write',
+        max_workers=1,
+        compaction=False,
+        prompt_cache=False,
+        merge_verifier=lambda _context: VerificationResult.failed(
+            verifier='merge-check',
+            feedback='merged changes do not pass the checks',
+        ),
+        require_merge_verification=True,
+    )
+    try:
+        team.ask('have a worker write worker.txt')
+        worker = team.results[0]
+        assert worker.status == 'merge_verification_failed'
+        assert worker.changed_paths == ['worker.txt']
+        assert worker.merge_verification is not None
+        assert worker.merge_verification.status == 'failed'
+        assert 'merged changes do not pass the checks' in worker.error
+        assert (repo / 'worker.txt').exists()
     finally:
         team.close()
 

@@ -46,6 +46,7 @@ A Python framework for building LLM-powered AI agent orchestration systems.
 - [Sub-agent Delegation](#sub-agent-delegation)
 - [Coding Harness](#coding-harness)
 - [General Harness Profiles](#general-harness-profiles)
+- [Result Trust and Evidence](#result-trust-and-evidence)
 - [Structured Output](#structured-output)
 - [Tool Sandbox](#tool-sandbox)
 - [Global Manager](#global-manager)
@@ -1410,18 +1411,25 @@ with Team('.', roles=[Role('reviewer', 'Review the change', max_steps=20)]) as t
   shared-write claim protocol is intentionally not implemented.
 * `team.delegate(role, task)` runs a worker directly and returns a structured
   `WorkerResult`.
-* Workers are transient and each result carries run id, usage, budget and
-  duration. Team-level `max_workers`, `max_worker_calls`, `worker_timeout` and
-  optional token/USD/time budgets are enforced; parallel workers receive the
-  remaining team budget when they start. `Team` is not `Group`: it does not
+* Workers are transient and each result carries run id, usage, budget,
+  duration, verification and its result envelope. Team-level `max_workers`,
+  `max_worker_calls`, `worker_timeout` and optional token/USD/time budgets are
+  enforced. When a team budget is active, budgeted workers start one at a time
+  so each gets the remaining budget; without a team budget they may run in
+  parallel. `WorkerSpec` overrides permission, isolation, instructions and step
+  limits per role. `require_worker_verification=True` rejects unverified or
+  failed workers before an isolated merge. `Team` is not `Group`: it does not
   share mutable memory; worker writes only reach the workspace through the
-  isolated merge path.
+  isolated merge path. `Team.cancel()`, `Team.envelope` and
+  `Team.eval_record()` cover cancellation, merged evidence and evaluation.
 * Use `Team.close()` or a `with` block.
 
 The harness tests are fully offline (`FakeLLM`) and live in
 `tests/test_harness_contracts.py`, `tests/test_harness_core.py`,
 `tests/test_harness_session.py`, `tests/test_harness_team.py`,
-`tests/test_harness_research.py` and `tests/test_harness_p3.py`.
+`tests/test_harness_research.py`, `tests/test_harness_p3.py`,
+`tests/test_harness_trust.py`, `tests/test_harness_trust_more.py` and
+`tests/test_harness_trust_eval.py`.
 
 ## General Harness Profiles
 
@@ -1498,6 +1506,66 @@ Section workers use `ResearchProfile(include_reports=False)` and cannot write
 the report; only the editor can. The shared-write claim protocol and real-model
 comparative benchmarks are not part of this version. See the
 [roadmap](docs/general-harness-roadmap.md) for the design and open items.
+
+## Result Trust and Evidence
+
+`SessionResult` and `WorkerResult` carry not just an answer but also
+`verification` and `envelope` (a `ResultEnvelope`, version 1). An envelope
+records claims, evidence references, verification records and explicit
+conflicts. `verified` requires a passed record from a named verifier.
+
+```python
+from orchify.harness import CompositeVerifier, Session, TaskSpec
+
+verifier = CompositeVerifier([my_structural_check], mode='all')
+with Session('.', verifier=verifier) as session:
+    result = session.ask(TaskSpec(goal='Check the release notes'))
+    print(result.verification.status)   # passed / failed / unknown / unverified
+    print(result.envelope.claim_counts())
+```
+
+* `CompositeVerifier([v1, v2], mode='all')` runs every verifier and combines
+  outcomes conservatively: `passed` only when every verifier passes, `failed`
+  if any fails, `unknown` if any errors, and `unverified` when none judged.
+  With `mode='any'` a failure requires all to fail. A verifier exception or
+  invalid return is `unknown`, never an upgrade.
+* `merge_envelopes(...)` merges results without majority voting. Identical
+  claims are folded; when the same claim is both verified and failed it becomes
+  `contested` and a conflict record is added. `Team.envelope` merges the Lead
+  result and worker envelopes; `ResearchWorkflow` merges planning, section and
+  editor envelopes.
+* Worker verification is opt-in. With
+  `Team(..., require_worker_verification=True)`, unverified or failed workers
+  become `unverified`/`verification_failed` and are rejected before any
+  isolated merge. `WorkerSpec` sets permission, isolation, instructions and
+  step limits per role; `Team.cancel()` cancels one worker or the whole Team;
+  `Team.eval_record()` aggregates profile, verification and cost data.
+* `Team(..., merge_verifier=..., require_merge_verification=True)` runs a
+  verifier against the Lead workspace after an isolated worker's changes are
+  merged. Passed results stay `ok`; failed results become
+  `merge_verification_failed` and unverified/unknown results become
+  `merge_unverified`. The merge is not rolled back automatically. Merge outcomes
+  are recorded on `WorkerResult.merge_verification`, in the worker envelope and
+  in `EvalRecord.merge_verification`.
+* `run_trust_eval(cases, solver)` measures a solver's result trust rather than
+  answer text alone: unsupported-claim rate, false-verified rate, required-claim
+  coverage, conflict preservation and verification cost. `red_team_cases()`
+  supplies five synthetic baseline cases (fabricated citation, shared-source
+  error, stale evidence, conflicting sources, verifier false positive).
+  `run_trust_baseline` compares named solvers. These are offline baselines, not
+  real-model quality claims.
+* `calibrate_verifiers([...])` computes pass rates and average cost per verifier
+  from `EvalRecord` objects, and `schedule_verifications(claims, verifier=...)`
+  ranks pending claims by risk/cost for spot checks. Both are explicit helpers,
+  not automatic trust scores; no reputation model is learned.
+* `ResearchWorkflow(..., require_section_notes=True)` fails before the editor
+  when a section worker produced no note artifact. Verification remains
+  mechanical: a passed test, schema or citation check proves only that check,
+  not real-world truth.
+
+The evidence layer preserves disagreement instead of reducing it to a vote. It
+does not implement shared-write claims, cryptographic tamper evidence or
+real-model multi-agent quality benchmarks.
 
 ## Structured Output
 
@@ -1732,12 +1800,15 @@ python tests/test_harness_team.py
 python tests/test_harness_contracts.py
 python tests/test_harness_research.py
 python tests/test_harness_p3.py
+python tests/test_harness_trust.py
+python tests/test_harness_trust_more.py
+python tests/test_harness_trust_eval.py
 ```
 
 The suite is fully offline: a scripted fake LLM stands in for the provider, and
 the MCP tests start a real (but local, inline) MCP server over stdio or mount the
 streamable-HTTP transport in-process.
-505 tests, no network — the four pause points (including mid-stream and the last
+524 tests, no network — the four pause points (including mid-stream and the last
 step), the lost-resume race, stop-while-parked, approval approve/reject/timeout,
 run/turn identity, group member handles and the voting tally, the per-instance
 run guard (`allow_concurrent_runs`), run-completion handles and their reuse,
@@ -1763,6 +1834,10 @@ the in-run control channel (stop, override, message rewrites, inject/deny tool
 results, malformed arguments, unknown tools), and the mid-answer stream retry
 (duplicate-free replay, divergent-replay failure, the reasoning prefix, the
 `ORCHIFY_STREAM_RETRIES` switch) and hook priority plus background dispatch.
+The harness trust layer adds evidence envelopes, conservative composite
+verification, conflict-preserving merges, worker verification gates, per-role
+worker specs, Team cancellation/evaluation, verifier calibration and risk/cost
+verification scheduling.
 
 The newer subsystems have their own files: `test_latency.py` pins the
 event-driven waits (with `POLL_INTERVAL` forced to 5 seconds, a resume, an
