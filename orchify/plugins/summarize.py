@@ -139,7 +139,11 @@ class Summarizer:
         model = self.model or str(getattr(llm, 'model', '') or '')
         text = ''
         try:
-            async for response in llm.request(
+            from orchify._meter import current_meter
+            from functools import partial
+            meter = current_meter.get()
+            send = partial(meter.summary,llm) if meter is not None and not meter.in_summary else llm.request
+            async for response in send(
                 messages=prompt,
                 model=model,
                 max_tokens=self.max_tokens,

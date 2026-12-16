@@ -11,6 +11,33 @@ DEFAULT_PRICE_TABLE: Dict[str, Dict[str, float]] = PRICES
 
 
 @dataclass
+class ToolCallBudget:
+    """One run's request slots, reserved serially before parallel dispatch."""
+
+    limit: int
+    notify: bool = False
+    used: int = 0
+    rejected: int = 0
+
+    def __post_init__(self):
+        if type(self.limit) is not int or self.limit < 0:
+            raise ValueError('max_tool_calls must be a nonnegative integer')
+        if not isinstance(self.notify, bool):
+            raise ValueError('show_tool_budget must be a boolean')
+
+    def reserve(self) -> bool:
+        if self.used >= self.limit:
+            self.rejected += 1
+            return False
+        self.used += 1
+        return True
+
+    def snapshot(self) -> Dict[str, Any]:
+        return dict(limit=self.limit, used=self.used, remaining=self.limit - self.used,
+                    rejected=self.rejected, notify=self.notify)
+
+
+@dataclass
 class Price:
     '''USD per 1M tokens for one model.'''
 

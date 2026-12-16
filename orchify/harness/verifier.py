@@ -54,6 +54,9 @@ class VerificationResult:
     evidence: Tuple[ArtifactRef, ...] = ()
     feedback: str = ''
     verifier: str = ''
+    issue: str = 'unspecified'
+    recovery: str = 'unspecified'
+    retry_after: float = 0.0
 
     def __post_init__(self) -> None:
         if self.status not in VERIFICATION_STATUSES:
@@ -61,6 +64,12 @@ class VerificationResult:
                 f'Invalid verification status {self.status!r}; expected one of '
                 f'{VERIFICATION_STATUSES}.'
             )
+        if self.issue not in ('unspecified', 'format', 'content', 'constraint', 'evidence', 'calculation', 'tool', 'context'):
+            raise ValueError('invalid verification issue')
+        if self.recovery not in ('unspecified', 'pending', 'terminal', 'recoverable'):
+            raise ValueError('invalid recovery state')
+        if type(self.retry_after) not in (int, float) or not 0 <= self.retry_after <= 60:
+            raise ValueError('retry_after must be between 0 and 60 seconds')
         object.__setattr__(self, 'checks', tuple(self.checks or ()))
         object.__setattr__(self, 'evidence', tuple(self.evidence or ()))
         object.__setattr__(self, 'feedback', str(self.feedback or ''))
@@ -97,10 +106,13 @@ class VerificationResult:
         verifier: str = '',
         feedback: str = '',
         evidence: Tuple[ArtifactRef, ...] = (),
+        issue: str = 'unspecified',
+        recovery: str = 'unspecified',
+        retry_after: float = 0.0,
     ) -> 'VerificationResult':
         '''Outcome used when at least one required check failed.'''
         return cls(
-            'failed',
+            'failed', issue=issue, recovery=recovery, retry_after=retry_after,
             checks=tuple(checks),
             evidence=tuple(evidence),
             feedback=feedback,
@@ -131,6 +143,9 @@ class VerificationResult:
             'evidence': [item.as_dict() for item in self.evidence],
             'feedback': self.feedback,
             'verifier': self.verifier,
+            **({'issue': self.issue} if self.issue != 'unspecified' else {}),
+            **({'recovery': self.recovery} if self.recovery != 'unspecified' else {}),
+            **({'retry_after': self.retry_after} if self.retry_after else {}),
         }
 
 

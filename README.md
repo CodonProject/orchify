@@ -1343,6 +1343,143 @@ The `llm` argument is optional: when omitted, the same environment/provider
 setup as `Agent.from_env` is used. Pass a configured client to reuse one
 provider instance across sessions and teams.
 
+Tool requests can be limited independently of model turns. By default there
+is no call cap or balance hint. Each ask starts with a fresh counter.
+
+```python
+with Session('.', max_tool_calls=6, show_tool_budget=True) as session:
+    result = session.ask('Find the relevant tests.', max_tool_calls=3)
+    print(result.tool_budget)  # limit, used, remaining, rejected, notify
+```
+
+Requests reserve slots in order before parallel dispatch, including failed
+or permission-denied requests. Excess requests receive a denial without
+execution. The model can still answer within the step limit. A zero cap
+blocks all calls. The cap applies to this agent, not nested agents.
+Pass `show_tool_budget=False` to an ask to hide the balance without changing
+enforcement. An explicit per-ask cap replaces the session default.
+
+Planning and revision are also opt-in. Both the session and an individual
+ask accept the same policy. Pass `EffortPolicy()` to disable extra turns.
+
+```python
+from orchify.harness import EffortPolicy, Session
+
+policy = EffortPolicy(plan_updates=2, revisions=2, adaptive_stop=True)
+with Session('.', permission='read_only', harness_effort=policy,
+             max_steps=8, max_tool_calls=4) as session:
+    result = session.ask('Identify the test entry point and cite the file.')
+    print(result.effort_trace, result.verification.status)
+```
+
+- Each plan update uses a model step without tools. The initial checklist
+  can be refreshed after tool results or a rejected draft. Planning requires
+  at least three steps left. Only the latest checklist guides the next request.
+- With revisions enabled, the verifier may run on multiple candidates.
+  Use a repeatable, side-effect-free verifier. Its feedback can be sent to
+  the model, so keep private data and hidden answers out of it. A pass ends
+  the run. A failure allows revision. An unverified draft can be self-reviewed
+  but stays unverified without evidence. An unknown result ends review.
+- Adaptive stopping ends review on an unchanged consecutive answer, status
+  and feedback. At the tool cap it removes tools and requests a final answer.
+  The trace records review decisions separately from the runtime stop reason.
+  Check verification status before relying on the answer.
+- Extra calls share the original step and resource limits. Checklists and
+  candidate messages may be retained in evaluation records or run history.
+
+### General harness effort
+
+[Joint reasoning and repair budgets](docs/joint-policy.md) describes the opt-in
+`JointPolicy`, provider calibration, and per-request decisions.
+
+[Composable harness controls and integration checks](docs/harness-effort-integration.md)
+cover `HarnessOptions`, request accounting, review and progressive tool loading.
+The adaptive preset can move up one level after a recoverable failed check,
+up to high. Each ask keeps its own limits and trace.
+
+Use `harness_effort` on a session or one ask to set orchestration ceilings.
+The named levels leave the model's `thinking` and reasoning effort settings alone.
+They share the existing step, token, time and tool limits. A passed check ends
+the run early. Higher ceilings do not require additional calls.
+
+| Level | Plan updates | Repairs after failed checks | Extra polls per pending candidate |
+| --- | ---: | ---: | ---: |
+| off | 0 | 0 | 0 |
+| low | 0 | 1 | 1 |
+| medium | 1 | 2 | 2 |
+| high | 2 | 3 | 3 |
+
+`adaptive` resolves a level for each task. It counts three explicit signals:
+`metadata["decomposable"] is True`, two or more acceptance checks, and two
+or more constraints. Zero, one, or two or more signals select low, medium,
+or high respectively. At most two available steps select low. This initial
+heuristic does not infer difficulty from prose. The controller can skip
+planning for indivisible tasks and limit repeated failed attempts. A task
+with a zero tool cap can still plan without exposing tools.
+
+```python
+from orchify.harness import Session, TaskSpec
+
+task = TaskSpec("Compare the two supplied summaries",
+                metadata={"decomposable": True},
+                acceptance=("Identify disagreements", "Cite both sources"))
+with Session(".", permission="read_only", harness_effort="adaptive",
+             self_verify=False) as session:
+    result = session.ask(task)
+    print(result.effort_trace["level"])
+    direct = session.ask("Summarize the conclusion", harness_effort="off")
+```
+
+The trace records requested and resolved levels and the signals used.
+An omitted ask setting inherits the session policy. The session default
+remains unset. Named levels default to no self-review. Even `off` allows an
+explicit independent `self_verify=True` and a final external check.
+Custom `EffortPolicy` objects retain the existing routing behavior. In
+particular, `EffortPolicy.auto()` may route model thinking on repairs and
+is distinct from the named `adaptive` preset.
+
+### Adaptive effort and independent self-review
+
+`self_verify` is a separate switch on both Session and ask. A per-ask
+value takes precedence. Explicit True requests one review of an unverified
+draft when steps remain. False skips that review. External checks and
+repairs for failed checks still run. A verified pass stops immediately.
+Leaving it unset preserves the existing revision policy.
+
+```python
+from orchify.harness import EffortPolicy, Session, TaskSpec
+
+policy = EffortPolicy.auto(output_tokens=4096, answer_reserve=768)
+task = TaskSpec("Compare test fixtures", metadata={"family": "coding",
+                                                    "decomposable": True})
+with Session(".", permission="read_only", harness_effort=policy) as session:
+    result = session.ask(task, self_verify=False, timeout=120)
+    print(result.verification.status, result.effort_trace)
+```
+
+- Auto uses explicit task metadata to allow planning. It reserves output
+  space during planning and caps subsequent requests using provider-reported
+  completion usage. Set the ordinary token/time limits as well. A provider
+  can consume its entire generation allowance on reasoning.
+- Use `answer_normalizer=` on ask for a deterministic parser returning
+  canonical text or None. It runs on complete drafts before verification.
+  Stream consumers may already have seen the original text.
+- A verifier may return `VerificationResult.failed(issue="content")` to
+  request a reasoning repair. Other issues are `constraint`, `format` and
+  `evidence`. Auto can change the thinking flag during a repair.
+  Use `recovery="pending", retry_after=0.5` only when the verifier can
+  refresh its own evidence. Auto permits three additional polls per run.
+  A ready source can return `recoverable` with new observations, or
+  `terminal` to end the attempt without a pass.
+- `CapabilityProfile.calibrate(model, family, ceiling, trials)` compares
+  at least four paired cases by default. Supply the resulting profile to
+  `EffortPolicy.auto(capability=...)`. Session matches the request's model,
+  family metadata and output ceiling for initial automatic thinking.
+  Outside Session, `EffortController.strategy(total, prompt_allowance)`
+  selects a calibrated thinking mode and branch caps for a caller-managed
+  search. Calibrate with the same budget definition used at inference.
+  Session never starts extra workers automatically.
+
 Tools and permissions:
 
 The examples in this section use the default `coding` profile. `Session(profile=...)`

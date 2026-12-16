@@ -17,6 +17,7 @@ from orchify.runtime    import (
     plan_outgoing_call, prepare_call, resolve_run_timeout, set_call_path,
     wait_for_run,
 )
+from orchify._meter import EffortLimit
 from orchify.budget     import Budget
 from orchify.gate       import get_llm_gate, get_llm_rpm, get_run_gate
 
@@ -1395,6 +1396,11 @@ class Agent:
         llm_kwargs: Optional[Dict[str, Any]] = None,
         run_id: str = '',
     ) -> AsyncGenerator[Union[AgentEvent, ToolEvent, RuntimeEvent], None]:
+        # Consume the session-local counter before constructing provider kwargs.
+        llm_kwargs = dict(llm_kwargs or {})
+        tool_budget = llm_kwargs.pop('_session_tool_budget', None)
+        effort_run = llm_kwargs.pop('_session_effort', None)
+        orchestration = effort_run.runtime if effort_run is not None else None
         working_messages = self._build_run_messages(messages)
         turn_id = make_turn_id(run_id, 1) if run_id else safecode(length=4)
 
@@ -1828,7 +1834,36 @@ class Agent:
                 yield budget_now
                 break
 
-            tools_payload = [t.info for t in self.tools.values()] if self.tools else None
+            # A session cap applies even when the effort controller is disabled.
+            # Keep reserve() as the enforcement boundary for unsolicited calls.
+            can_call = tool_budget is None or tool_budget.used < tool_budget.limit
+            tools_payload = [t.info for t in self.tools.values()] if self.tools and can_call else None
+
+            planning, guidance = False, ''
+            if effort_run is not None:
+                if orchestration:
+                    orchestration.bind_model(current_model())
+                    profile = effort_run.policy.tool_profile
+                    if profile:
+                        tools_payload = profile.select(tools_payload, current_model(),
+                                                       effort_run.controller.family, tool_budget)
+                control = effort_run.controller
+                if control.budget and not control.budget.remaining(accumulated_usage):
+                    stop_reason = effort_run.reason = 'output_budget'
+                    executed_step = step - 1
+                    break
+                planning, guidance = effort_run.prepare(max_steps - step + 1, tool_budget,
+                                                        accumulated_usage)
+                if planning or effort_run.exhausted:
+                    tools_payload = None
+
+            if orchestration:
+                if not orchestration.ledger.room():
+                    stop_reason = effort_run.reason = 'request_budget'
+                    executed_step = step - 1
+                    break
+                tools_payload, planning, guidance = orchestration.prepare(
+                    tools_payload, planning, guidance, max_steps-step+1, accumulated_usage, working_messages)
 
             def build_request():
                 '''Merge the agent, run and feedback request parameters.
@@ -1900,6 +1935,35 @@ class Agent:
                     stopped = True
                     break
                 req_kwargs, extra_data = build_request()
+                if effort_run is not None:
+                    if orchestration:
+                        orchestration.ledger.output_limited = bool(effort_run.controller.budget or budget.enabled())
+                        if any(k in extra_data for k in ('tools','messages')):
+                            raise ValueError('managed requests cannot override tools or messages in extra_data')
+                    if effort_run.controller.budget:
+                        for key in ('max_tokens', 'max_completion_tokens'):
+                            override = extra_data.pop(key, None)
+                            if override is not None:
+                                current = req_kwargs.get('max_tokens')
+                                req_kwargs['max_tokens'] = min(current, override) if current is not None else override
+                    selection = orchestration and orchestration.stage == 'catalog'
+                    effort_run.controller.configure(req_kwargs, accumulated_usage, planning or selection)
+                    if orchestration and orchestration.stage == 'tool_review' and effort_run.controller.budget:
+                        allowance = effort_run.controller.budget
+                        req_kwargs['max_tokens'] = min(req_kwargs['max_tokens'],
+                            allowance.remaining(accumulated_usage) - allowance.answer_reserve)
+                        effort_run.controller.events[-1].update(route='tool_review', cap=req_kwargs['max_tokens'])
+                    if selection:
+                        req_kwargs['max_tokens'] = min(req_kwargs.get('max_tokens') or 256,256)
+                        effort_run.controller.events[-1].update(route='catalog', cap=req_kwargs['max_tokens'])
+                    if orchestration and orchestration.joint:
+                        allowance = effort_run.controller.budget
+                        orchestration.joint.configure(
+                            req_kwargs, current_model(), orchestration.stage,
+                            allowance.remaining(accumulated_usage) if allowance else None,
+                        )
+                        effort_run.controller.events[-1].update(thinking=req_kwargs.get('thinking'),
+                                                               cap=req_kwargs.get('max_tokens'))
                 assembler = ToolEventAssembler()
 
                 llm_held = True
@@ -1910,8 +1974,33 @@ class Agent:
                         stream_aborted = True
                         break
 
-                response_gen = self.llm.request(
-                    messages=working_messages,
+                request_messages = working_messages
+                if tool_budget is not None and tool_budget.notify:
+                    # Request only: never persist a stale balance into another ask.
+                    hint = (f'Tool calls remaining: {tool_budget.limit - tool_budget.used}'
+                            f' of {tool_budget.limit}.')
+                    if working_messages and working_messages[0].get('role') == 'system':
+                        head = working_messages[0]
+                        request_messages = [dict(head, content=head['content'] + '\n' + hint),
+                                            *working_messages[1:]]
+                    else:
+                        request_messages = [dict(role='system', content=hint), *working_messages]
+                if orchestration and orchestration.joint:
+                    request_messages = orchestration.joint.project(request_messages, orchestration.stage)
+                if guidance:
+                    request_messages = [*request_messages, dict(role='user', content=guidance)]
+                if not orchestration and effort_run is not None and effort_run.policy.tool_profile is not None:
+                    tools_payload = effort_run.policy.tool_profile.select(
+                        tools_payload, req_kwargs.get('model', self.model),
+                        effort_run.controller.family, tool_budget)
+                send = self.llm.request
+                if orchestration:
+                    from functools import partial
+                    stage = 'retry' if retries or stream_retried else orchestration.stage
+                    send = partial(orchestration.ledger.stream, self.llm, stage)
+                    orchestration.offered = {t.get('function',t).get('name') for t in tools_payload or []}
+                response_gen = send(
+                    messages=request_messages,
                     model=req_kwargs.pop('model', self.model),
                     tools=tools_payload,
                     extra_data=extra_data,
@@ -1985,6 +2074,10 @@ class Agent:
                         except Exception:
                             pass
                     break
+                except EffortLimit as exc:
+                    stop_reason = effort_run.reason = str(exc)
+                    stream_aborted = True
+                    break
                 except Exception as exc:
                     retry_fb = None
                     for fb in drain_feedback({'control:retry'}):
@@ -2047,6 +2140,8 @@ class Agent:
                     stopped = True
                     break
 
+            if orchestration:
+                orchestration.ledger.settle_summaries(accumulated_usage)
             accumulated_usage['completion_tokens'] += final_status.completion_tokens
             accumulated_usage['prompt_tokens'] += final_status.prompt_tokens
             accumulated_usage['prompt_cache_hit_tokens'] += final_status.prompt_cache_hit_tokens
@@ -2059,17 +2154,36 @@ class Agent:
                     'the answer and streamed tool arguments are truncated.',
                     self.name, step)
 
+            if orchestration:
+                action, final_status = orchestration.intercept(final_status, max_steps-step, accumulated_usage)
+                if action == 'continue':
+                    continue
+                if action != 'normal':
+                    stop_reason = effort_run.reason = action
+                    break
+
+            if planning and final_status.tool_calls:
+                effort_run.record_plan('')
+            if planning and not final_status.tool_calls:
+                effort_run.record_plan(final_status.content or '')
+                # The next iteration checks the shared budget before any request.
+                continue
+
+            candidate_content = final_status.content
+            if (effort_run is not None and not final_status.tool_calls and candidate_content
+                    and final_status.finish_reason in ('stop', '', None)):
+                candidate_content = effort_run.normalize(candidate_content)
             assistant_msg = {
                 'role': 'assistant',
-                'content': final_status.content or None
+                'content': candidate_content or None
             }
 
             if final_status.tool_calls:
                 assistant_msg['tool_calls'] = final_status.tool_calls
             working_messages.append(assistant_msg)
 
-            if final_status.content:
-                last_answer = final_status.content
+            if candidate_content:
+                last_answer = candidate_content
 
             runs.append({
                 'step': step,
@@ -2085,6 +2199,24 @@ class Agent:
                 break
 
             if not final_status.tool_calls:
+                if (effort_run is not None and (effort_run.policy.revisions or effort_run.policy.self_verify
+                                                or effort_run.policy.max_polls)
+                        and final_status.finish_reason in ('stop', '', None) and candidate_content):
+                    def interrupted():
+                        nonlocal stopped
+                        stopped = stopped or stop_requested()
+                        return stopped or bool(budget_event(current_model(), step))
+
+                    again = await effort_run.candidate(last_answer, run_id, step,
+                                                       accumulated_usage, max_steps - step, interrupted)
+                    if stopped:
+                        break
+                    if budget_result['exceeded']:
+                        yield budget_event(current_model(), step)
+                        stopped = True
+                        break
+                    if again:
+                        continue
                 stop_reason = (
                     'length' if final_status.finish_reason == 'length'
                     else 'answer'
@@ -2127,6 +2259,16 @@ class Agent:
                     turn=step
                 )
 
+                if tool_budget is not None and not tool_budget.reserve():
+                    completed_results[tool_id] = (
+                        tool_name, '[denied] Tool call budget exhausted. Submit your answer.')
+                    finish_extras[tool_id] = {'tool_budget_exhausted': True}
+                    continue
+
+                if planning:
+                    completed_results[tool_id] = (tool_name, '[denied] No tools during planning.')
+                    finish_extras[tool_id] = {}
+                    continue
                 injected = inject_map.get(tool_id)
                 if injected is None:
                     injected = inject_map.get(tool_name)
@@ -2314,6 +2456,8 @@ class Agent:
             if stopped:
                 break
 
+            if effort_run is not None:
+                effort_run.tools_completed()
             self._checkpoint_step(run_id, step, working_messages)
 
         if not stopped:

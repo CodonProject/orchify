@@ -60,6 +60,9 @@ class FinalStatus:
     prompt_cache_hit_tokens: int = field(default=0)
     prompt_cache_miss_tokens: int = field(default=0)
     total_tokens: int = field(default=0)
+    # None distinguishes unavailable telemetry from an explicit zero.
+    cache_read_tokens: Optional[int] = None
+    cache_write_tokens: Optional[int] = None
 
 
 @dataclass

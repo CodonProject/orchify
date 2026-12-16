@@ -256,3 +256,46 @@ def test_session_tool_owner_is_not_exposed_under_lower_permissions(tmp_path):
                  compaction=False, prompt_cache=False, session_id='filter') as session:
         assert session.tool_names == []
         assert session.ask('x').answer == 'ok'
+
+
+def test_session_tool_budget_parallel_reset_and_override(tmp_path):
+    root = _root(tmp_path)
+    calls = [tool_call('write_file', '{"path":"%s","content":"ok"}' % name, name)
+             for name in ('first', 'second')]
+    llm = FakeLLM([[final('', calls)], [final('done')],
+                   [final('', calls[1:])], [final('blocked')],
+                   [final('', calls[1:])], [final('reset')]])
+    offered = []
+
+    async def capture_tools(data, downstream):
+        offered.append(data.get('tools'))
+        async for event in downstream(data):
+            yield event
+
+    llm.use(capture_tools)
+    with _session(tmp_path, llm, max_tool_calls=1, show_tool_budget=True) as s:
+        result = s.ask('write twice')
+        assert (root / 'first').exists() and not (root / 'second').exists()
+        assert result.tool_budget == dict(limit=1, used=1, remaining=0, rejected=1, notify=True)
+        assert s.eval_record(result).metadata['tool_budget'] == result.tool_budget
+        assert 'remaining: 1 of 1' in str(llm.calls[0])
+        assert 'remaining: 0 of 1' in str(llm.calls[1])
+        assert 'budget exhausted' in str(llm.calls[1])
+        blocked = s.ask('skip', max_tool_calls=0, show_tool_budget=False)
+        assert blocked.tool_budget['rejected'] == 1
+        assert offered[0]
+        assert offered[1] is None
+        assert offered[2] is None
+        assert 'Tool calls remaining:' not in str(llm.calls[2])
+        assert not (root / 'second').exists()
+        assert s.ask('again').tool_budget['used'] == 1
+        assert (root / 'second').exists()
+
+
+@pytest.mark.parametrize('limit', [-1, True, 1.5])
+def test_invalid_tool_budget(tmp_path, limit):
+    _root(tmp_path)
+    with _session(tmp_path, FakeLLM([[final('ok')]])) as s:
+        with pytest.raises(ValueError, match='max_tool_calls'):
+            s.ask('bad', max_tool_calls=limit)
+        assert s.ask('default').tool_budget is None

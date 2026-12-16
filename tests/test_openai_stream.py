@@ -449,3 +449,35 @@ def main():
 
 if __name__ == '__main__':
     sys.exit(main())
+
+
+def test_modelscope_qwen38_thinking_switch():
+    llm = OpenAICompat(api_key='test', base_url='https://api-inference.modelscope.cn/v1')
+    for mode in ('disabled', 'enabled', 'auto'):
+        payload = llm._build_payload([], 'Qwen/Qwen3.8-27B', None, 0, 1, False,
+                                     1536, mode, 'medium', None)
+        assert 'thinking' not in payload
+        if mode == 'auto':
+            assert 'enable_thinking' not in payload
+        else:
+            assert payload['enable_thinking'] is (mode == 'enabled')
+
+
+def test_loopback_nemotron_anonymous_template():
+    llm = OpenAICompat(api_key='', base_url='http://127.0.0.1:9931/v1')
+    assert llm.missing_credentials() is None
+    assert OpenAICompat(api_key='', base_url='https://127.0.0.1.example.com/v1').missing_credentials()
+    for flag in (False, True):
+        data = llm._build_payload([], 'NVIDIA-Nemotron-3.5-Bolt-E4B', None, 0, 1,
+                                  False, None, flag, 'medium', None)
+        assert 'thinking' not in data
+        assert data['chat_template_kwargs']['enable_thinking'] is flag
+
+def test_cache_read_presence():
+    for fields, expected in [({}, None), ({'prompt_tokens_details': None}, None),
+                             ({'prompt_cache_hit_tokens': 0}, 0),
+                             ({'prompt_tokens_details': {'cached_tokens': 9}}, 9)]:
+        line = _sse({'usage': {'prompt_tokens': 10, **fields}})
+        final = _run(OpenAICompat(api_key='k'), [line])[-1].final_status
+        assert final.cache_read_tokens == expected
+        assert final.cache_write_tokens is None

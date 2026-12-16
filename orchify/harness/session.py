@@ -14,11 +14,12 @@ import re
 import threading
 import time
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Union
 
 from orchify.agent import Agent
+from orchify.budget import ToolCallBudget
 from orchify.broker import orchify_broker
 from orchify.errors import RunFailed, RunTimeout
 from orchify.llm import LLMInterface
@@ -35,6 +36,9 @@ from orchify.harness.claims import (
     VerificationRecord,
 )
 from orchify.harness.eval import EvalRecord
+from orchify.harness.options import HarnessOptions
+from orchify.harness.orchestration import Orchestration
+from orchify.harness.effort import EffortPolicy, EffortRun, resolve_effort, validate_effort
 from orchify.harness.permissions import PermissionPolicy
 from orchify.harness.profile import (
     Profile,
@@ -124,6 +128,8 @@ class SessionResult:
     profile_version: str = ''
     verification: Optional[VerificationResult] = None
     envelope: Optional[ResultEnvelope] = None
+    tool_budget: Optional[Dict[str, Any]] = None
+    effort_trace: Optional[Dict[str, Any]] = None
 
     def __str__(self) -> str:
         return self.answer
@@ -137,6 +143,8 @@ class SessionResult:
             'steps': self.steps,
             'usage': dict(self.usage),
             'budget': dict(self.budget) if self.budget is not None else None,
+            **({'tool_budget': dict(self.tool_budget)} if self.tool_budget else {}),
+            **({'effort_trace': self.effort_trace} if self.effort_trace else {}),
             'event': self.event,
             'status': self.status,
             'error': self.error,
@@ -343,6 +351,11 @@ class Session:
             then drop.
         compaction_summarizer: Optional summarizer passed to the plugin.
         max_steps: Maximum model/tool steps per ask.
+        max_tool_calls: Optional per-ask cap on requested tool calls, including denials.
+        show_tool_budget: Show remaining slots to the model when a cap is set.
+        harness_options: Optional run components and resource limits.
+        harness_effort: Orchestration level (off, low, medium, high, adaptive) or EffortPolicy.
+        self_verify: Request a single self-review when external checks are unavailable.
         command_timeout: Shell command timeout for the built-in tool.
         command_output_chars: Character cap for command output.
         extra_command_env: Extra environment entries for commands.
@@ -381,6 +394,11 @@ class Session:
         compaction_stages: Optional[Sequence[str]] = None,
         compaction_summarizer: Optional[Any] = None,
         max_steps: int = 40,
+        max_tool_calls: Optional[int] = None,
+        show_tool_budget: bool = False,
+        harness_effort: Optional[Union[str, EffortPolicy]] = None,
+        harness_options: Optional[HarnessOptions] = None,
+        self_verify: Optional[bool] = None,
         command_timeout: float = 60.0,
         command_output_chars: int = 30000,
         extra_command_env: Optional[Dict[str, str]] = None,
@@ -501,7 +519,18 @@ class Session:
         self._session_id_for_prompt = session_id
 
         self.model = model or req_model('gpt-4o')
+        validate_effort(harness_effort)
+        if self_verify is not None and type(self_verify) is not bool:
+            raise ValueError('self_verify must be boolean')
+        self.self_verify = self_verify
+        if harness_options is not None and not isinstance(harness_options, HarnessOptions):
+            raise TypeError('harness_options must be HarnessOptions')
+        self.harness_options = harness_options
+        self.harness_effort = harness_effort
         self.max_steps = max_steps
+        ToolCallBudget(0 if max_tool_calls is None else max_tool_calls, show_tool_budget)
+        self.max_tool_calls = max_tool_calls
+        self.show_tool_budget = show_tool_budget
         self.llm = llm
         self._approver = approver
         self._approval_timeout = approval_timeout
@@ -897,6 +926,12 @@ class Session:
         *,
         task: Optional[TaskSpec] = None,
         max_steps: Optional[int] = None,
+        max_tool_calls: Optional[int] = None,
+        show_tool_budget: Optional[bool] = None,
+        harness_effort: Optional[Union[str, EffortPolicy]] = None,
+        harness_options: Optional[HarnessOptions] = None,
+        self_verify: Optional[bool] = None,
+        answer_normalizer: Optional[Callable[[str], Optional[str]]] = None,
         timeout: Optional[float] = None,
         **run_kwargs: Any,
     ) -> SessionResult:
@@ -908,6 +943,12 @@ class Session:
             task (Optional[TaskSpec]): Task descriptor for a string prompt;
                 defaults to the session's configured task or a task built from
                 the prompt.
+            max_tool_calls: Override the session cap for this ask. Zero blocks tools.
+            show_tool_budget: Override balance hints for this ask.
+            harness_options: Replace the session component configuration for this ask.
+            harness_effort: Override planning and revision policy for this ask.
+            self_verify: Per-ask override for model self-review, separate from verification.
+            answer_normalizer: Optional deterministic parser returning text or None.
             max_steps (Optional[int]): Per-ask step cap; defaults to the
                 session's configured ``max_steps``.
             timeout (Optional[float]): Seconds to wait for completion; None
@@ -944,6 +985,57 @@ class Session:
             steps = self.max_steps if max_steps is None else max_steps
             if not isinstance(steps, int) or isinstance(steps, bool) or steps <= 0:
                 raise ValueError('max_steps must be a positive integer')
+            limit = self.max_tool_calls if max_tool_calls is None else max_tool_calls
+            notify = self.show_tool_budget if show_tool_budget is None else show_tool_budget
+            if not isinstance(notify, bool):
+                raise ValueError('show_tool_budget must be a boolean')
+            counter = ToolCallBudget(limit, notify) if limit is not None else None
+            policy = self.harness_effort if harness_effort is None else harness_effort
+            policy, level = resolve_effort(policy, task_spec, steps)
+            if '_session_effort' in run_kwargs:
+                raise ValueError('_session_effort is reserved')
+            review = self.self_verify if self_verify is None else self_verify
+            options = self.harness_options if harness_options is None else harness_options
+            if options is None and level and level['requested']=='adaptive':
+                options = HarnessOptions(prompt='adaptive', tools='adaptive', stable_prefix=True,
+                                         context='adaptive' if self._compaction_plugin else 'session')
+            if options is not None and not isinstance(options,HarnessOptions):
+                raise TypeError('harness_options must be HarnessOptions')
+            automatic = (review is None and options is not None and options.review_profile is not None
+                         and (level is not None and level['resolved']!='off'
+                              or level is None and (policy is None or policy.self_verify is None)))
+            if options is not None:
+                policy = options.compose(policy or EffortPolicy(self_verify=False,route_model_effort=False))
+            if review is not None:
+                policy = replace(policy or EffortPolicy(), self_verify=review)
+            effort = None
+            if answer_normalizer is not None and policy is None:
+                policy = EffortPolicy()
+            if policy is not None:
+                def check(answer, rid, step, usage):
+                    candidate = SessionResult(
+                        answer=answer, run_id=rid, steps=step, usage=usage, task=task_spec,
+                        stop_reason='answer', profile=self.profile_name,
+                        profile_version=self.profile_version,
+                        tool_budget=counter.snapshot() if counter is not None else None)
+                    return self._verify(task_spec, candidate)
+                effort = EffortRun(policy, check,
+                                   decomposable=task_spec.metadata.get('decomposable') is True,
+                                   normalizer=answer_normalizer, model=self.model,
+                                   family=task_spec.metadata.get('family', ''))
+                if options is not None or level is not None:
+                    effort.runtime = Orchestration(options or HarnessOptions(), effort, level,
+                                                   self.max_prompt_tokens, self._context_policy.reserve_tokens,
+                                                   self._compaction_plugin)
+                    effort.runtime.auto_review = automatic
+                    if options and options.joint:
+                        from .joint import JointRun
+                        effort.runtime.joint = effort.runtime.ledger.joint = JointRun(options.joint, task_spec)
+                run_kwargs['_session_effort'] = effort
+            if '_session_tool_budget' in run_kwargs:
+                raise ValueError('_session_tool_budget is reserved')
+            if counter is not None:
+                run_kwargs['_session_tool_budget'] = counter
             self.last_result = None
             self.last_eval_record = None
             self._pin_task(task_spec)
@@ -992,7 +1084,22 @@ class Session:
                 profile=self.profile_name,
                 profile_version=self.profile_version,
             )
-            result.verification = self._verify(task_spec, result)
+            if counter is not None:
+                result.tool_budget = counter.snapshot()
+            if effort is not None:
+                result.effort_trace = effort.snapshot()
+                if effort.runtime:
+                    if not effort.reason:
+                        effort.reason = result.stop_reason
+                        result.effort_trace['reason'] = effort.reason
+                    result.effort_trace.update(effort.runtime.snapshot())
+                if level is not None:
+                    result.effort_trace['level'] = level
+            if (effort is not None and effort.last and effort.last[0] == result.steps
+                    and result.stop_reason == 'answer'):
+                result.verification = effort.last[1]
+            else:
+                result.verification = self._verify(task_spec, result)
             result.envelope = self._build_envelope(task_spec, result)
             self.last_result = result
             return result
@@ -1155,6 +1262,11 @@ class Session:
             if isinstance(raw_cost, (int, float)) and not isinstance(raw_cost, bool):
                 cost_usd = float(raw_cost)
         metadata = dict(self._profile_metadata)
+        if selected.effort_trace:
+            metadata['effort_trace'] = selected.effort_trace
+        if selected.tool_budget:
+            limits['max_tool_calls'] = selected.tool_budget['limit']
+            metadata['tool_budget'] = dict(selected.tool_budget)
         metadata.update({
             'session_id': self.session_id,
             'agent_name': self.agent_name,

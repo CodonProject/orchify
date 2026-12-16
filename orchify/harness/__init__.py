@@ -27,6 +27,13 @@ from orchify.harness.claims import (
     merge_envelopes,
 )
 from orchify.harness.eval import EvalRecord
+from orchify.harness.effort import EffortPolicy
+from orchify.harness.tool_profile import ToolProfile
+from orchify.harness.joint import JointPolicy, ProviderCalibration
+from orchify.harness.options import HarnessOptions, Skill
+from orchify.harness.proposals import ProposalHarness, ProposalPolicy, StabilityProfile, ReviewBenefit
+from orchify.harness.capability import CapabilityProfile, Trial
+from orchify.harness.control import AdaptivePlanning, ReasoningBudget, EffortController
 from orchify.harness.permissions import (
     PermissionPolicy,
     PermissionRule,
@@ -109,6 +116,8 @@ __all__ = [
     'Conflict',
     'ContextPolicy',
     'EvalRecord',
+    'CapabilityProfile', 'Trial',
+    'EffortPolicy', 'HarnessOptions', 'JointPolicy', 'ProviderCalibration', 'Skill', 'ToolProfile', 'ProposalHarness', 'ProposalPolicy', 'StabilityProfile', 'ReviewBenefit', 'AdaptivePlanning', 'ReasoningBudget', 'EffortController',
     'EvidenceRef',
     'FunctionVerifier',
     'ScheduledVerification',

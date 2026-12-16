@@ -138,6 +138,8 @@ async def stream_sse(
                 raise
             delay = retry_delay(attempt, backoff, jitter=_jitter_env(),
                                 retry_after=retry_after_seconds(exc))
+            from orchify._meter import note_retry
+            note_retry()
             attempt += 1
             if delay:
                 await asyncio.sleep(delay)

@@ -446,6 +446,8 @@ class AnthropicLLM(LLMInterface):
                 finish_reason=finish_reason,
                 completion_tokens=completion_tokens,
                 prompt_tokens=prompt_tokens,
+                cache_read_tokens=usage.get('cache_read_input_tokens'),
+                cache_write_tokens=usage.get('cache_creation_input_tokens'),
                 prompt_cache_hit_tokens=cache_hit,
                 prompt_cache_miss_tokens=max(0, prompt_tokens - cache_hit),
                 total_tokens=prompt_tokens + completion_tokens,

@@ -4,6 +4,7 @@ import hashlib
 import os
 import random
 import httpx
+from urllib.parse import urlsplit
 
 from typing import AsyncGenerator, Any, Optional, Literal
 
@@ -120,6 +121,7 @@ class OpenAICompat(LLMInterface):
         self.api_key  = api_key if api_key is not None else req_key()
         self.base_url = base_url if base_url is not None else req_url('https://api.openai.com/v1')
         self.url = '/chat/completions'
+        self._loopback = urlsplit(self.base_url).hostname in ('127.0.0.1', '::1', 'localhost')
 
     @property
     def full_url(self) -> str:
@@ -194,6 +196,14 @@ class OpenAICompat(LLMInterface):
                     'xhigh': 'high'
                 }
                 data['reasoning_effort'] = effort_map.get(effort, 'medium')
+        elif (self.base_url.rstrip('/') == 'https://api-inference.modelscope.cn/v1'
+              and model.lower() == 'qwen/qwen3.8-27b'):
+            if thinking in ('enabled', 'disabled'):
+                data['enable_thinking'] = thinking == 'enabled'
+        elif (self._loopback
+              and 'nemotron-3.5-bolt-e4b' in model.lower()):
+            if thinking in ('enabled', 'disabled'):
+                data['chat_template_kwargs'] = {'enable_thinking': thinking == 'enabled'}
         elif is_deepseek:
             ds_thinking_type = 'adaptive' if thinking == 'auto' else thinking
             data['thinking'] = {'type': ds_thinking_type}
@@ -218,7 +228,7 @@ class OpenAICompat(LLMInterface):
             Optional[str]: None when a key is configured, otherwise a message
             naming the environment variable and the alternatives.
         '''
-        if self.api_key:
+        if self.api_key or self._loopback:
             return None
         return (
             'No API key configured: set API_KEY (or OPENAI_API_KEY) in the environment '
@@ -261,6 +271,8 @@ class OpenAICompat(LLMInterface):
                 if produced or attempt >= max_retries or not _is_retryable(exc):
                     raise
                 delay = _jitter(_retry_delay(attempt, exc))
+                from orchify._meter import note_retry
+                note_retry()
                 attempt += 1
                 if delay > 0:
                     await asyncio.sleep(delay)
@@ -280,7 +292,7 @@ class OpenAICompat(LLMInterface):
     ) -> AsyncGenerator[Response, None]:
         model = model or req_model('gpt-4o')
         headers = {
-            'Authorization': f'Bearer {self.api_key}',
+            **({'Authorization': f'Bearer {self.api_key}'} if self.api_key else {}),
             'Content-Type': 'application/json'
         }
         data = self._build_payload(messages, model, tools, temperature, top_p,
@@ -295,6 +307,7 @@ class OpenAICompat(LLMInterface):
 
         completion_tokens = 0
         prompt_tokens = 0
+        cache_read = None
         prompt_cache_hit_tokens = 0
         prompt_cache_miss_tokens = 0
         total_tokens = 0
@@ -351,12 +364,11 @@ class OpenAICompat(LLMInterface):
                     completion_tokens = usage.get('completion_tokens', 0)
                     total_tokens = usage.get('total_tokens', 0)
 
-                    prompt_details = usage.get('prompt_tokens_details', {})
-                    cached_tokens = prompt_details.get('cached_tokens')
-                    if cached_tokens is not None:
-                        prompt_cache_hit_tokens = cached_tokens
-                    else:
-                        prompt_cache_hit_tokens = usage.get('prompt_cache_hit_tokens', 0)
+                    prompt_details = usage.get('prompt_tokens_details') or {}
+                    cache_read = prompt_details.get('cached_tokens')
+                    if cache_read is None:
+                        cache_read = usage.get('prompt_cache_hit_tokens')
+                    prompt_cache_hit_tokens = cache_read or 0
 
                     prompt_cache_miss_tokens = usage.get('prompt_cache_miss_tokens')
                     if prompt_cache_miss_tokens is None:
@@ -459,6 +471,7 @@ class OpenAICompat(LLMInterface):
                 finish_reason=finish_reason,
                 completion_tokens=completion_tokens,
                 prompt_tokens=prompt_tokens,
+                cache_read_tokens=cache_read,
                 prompt_cache_hit_tokens=prompt_cache_hit_tokens,
                 prompt_cache_miss_tokens=prompt_cache_miss_tokens,
                 total_tokens=total_tokens

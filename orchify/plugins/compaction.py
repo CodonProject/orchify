@@ -712,7 +712,14 @@ class _CompactionMiddleware(Middleware):
 
     async def __call__(self, kwargs, next_request):
         '''Compact ``kwargs['messages']`` and stream the inner response.'''
-        await self.plugin.atrim(kwargs)
+        from orchify._meter import current_meter
+        meter = current_meter.get()
+        if meter is not None and meter.in_summary:
+            pass
+        elif meter is not None and meter.plugin is self.plugin:
+            await meter.compact(self.plugin, kwargs)
+        else:
+            await self.plugin.atrim(kwargs)
         async for response in next_request(kwargs):
             yield response
 
