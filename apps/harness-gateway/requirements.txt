@@ -1,0 +1,10 @@
+fastapi
+uvicorn
+httpx
+python-dotenv
+python-multipart
+keyring
+pillow
+pypdf
+python-docx
+beautifulsoup4

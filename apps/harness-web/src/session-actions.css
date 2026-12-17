@@ -1,0 +1,169 @@
+.sessionMenu {
+  position: fixed;
+  inset: auto;
+  margin: 0;
+  padding: 5px;
+  box-sizing: border-box;
+  width: min(176px, calc(100vw - 18px));
+  max-height: calc(100dvh - 18px);
+  overflow: auto;
+  background: var(--box);
+  color: var(--text);
+  border: 1px solid color-mix(in srgb, var(--line) 78%, transparent);
+  border-radius: 13px;
+  box-shadow:
+    0 5px 12px #00000012,
+    0 12px 34px #00000024;
+}
+[data-theme="light"] .sessionMenu {
+  box-shadow:
+    0 2px 5px #17203409,
+    0 9px 28px #17203418;
+}
+.sessionMenu::backdrop {
+  background: none;
+}
+.sessionMenu button {
+  width: 100%;
+  display: flex;
+  justify-content: flex-start;
+  gap: 10px;
+  padding: 0 10px;
+  height: 34px;
+  font: inherit;
+  font-size: 13px;
+  letter-spacing: 0.01em;
+  text-align: left;
+  color: var(--text);
+  border-radius: 8px;
+  white-space: nowrap;
+}
+.sessionMenu svg {
+  color: var(--quiet);
+  stroke-width: 1.75;
+}
+.sessionMenu kbd {
+  margin-left: auto;
+  border: none;
+  padding: 0;
+  color: var(--dim);
+  font: 12px system-ui;
+}
+.sessionMenu .delete {
+  position: relative;
+  margin-top: 9px;
+  color: #ff8887;
+}
+.sessionMenu .delete svg {
+  color: inherit;
+}
+.sessionMenu .delete:before {
+  content: "";
+  position: absolute;
+  height: 1px;
+  top: -5px;
+  left: 6px;
+  right: 6px;
+  background: var(--line);
+}
+.sessionMenu .delete small {
+  margin-left: auto;
+  font-size: 11px;
+}
+[data-theme="light"] .sessionMenu .delete {
+  color: #bc3037;
+}
+.sessionMenu button:focus-visible,
+.sessionMenu button:hover:enabled {
+  background: var(--soft);
+  outline: none;
+}
+.sessionMenu .delete:hover:enabled,
+.sessionMenu .delete:focus-visible {
+  background: #eb515119;
+  color: #ff8585;
+}
+[data-theme="light"] .sessionMenu .delete:hover:enabled,
+[data-theme="light"] .sessionMenu .delete:focus-visible {
+  color: #b21e2a;
+}
+.sessionMenu button:focus-visible {
+  box-shadow: inset 0 0 0 1px var(--edge);
+}
+.session:has(.sessionMore[aria-expanded="true"]) {
+  background: var(--soft);
+}
+.session .sessionMore[aria-expanded="true"] {
+  opacity: 1;
+  color: var(--text);
+}
+.session > button:first-child {
+  flex: 1;
+  min-width: 0;
+}
+.session .sessionMore {
+  position: relative;
+  flex: none;
+  padding: 6px;
+  margin-right: 4px;
+  color: var(--quiet);
+}
+.session .sessionMore:hover {
+  background: color-mix(in srgb, var(--text) 7%, transparent);
+}
+.session .sessionMore svg {
+  height: 17px;
+  width: 17px;
+}
+.sessionVeil {
+  z-index: 40;
+}
+.dialog.sessionEdit {
+  z-index: 41;
+  width: min(390px, calc(100vw - 32px));
+  padding: 17px 20px 20px;
+  border-radius: 18px;
+}
+.sessionEdit h2 {
+  font-size: 17px;
+  letter-spacing: 0;
+}
+.sessionEdit p {
+  overflow-wrap: anywhere;
+  margin: 8px 0 15px;
+}
+.sessionEdit p strong {
+  color: var(--text);
+}
+.sessionEdit input {
+  font-size: 15px;
+}
+.editActions {
+  margin-top: 20px;
+  justify-content: flex-end;
+}
+.editActions button {
+  height: 35px;
+  padding: 0 15px;
+  width: auto;
+  font-size: 14px;
+}
+.removeSession {
+  background: #c43c41;
+  color: white;
+}
+.removeSession:hover:enabled {
+  background: #ad3035;
+  color: white;
+}
+@media (pointer: coarse) {
+  .sessionMenu button {
+    height: 43px;
+  }
+  .sessionMenu kbd {
+    display: none;
+  }
+  .session .sessionMore {
+    padding: 10px;
+  }
+}

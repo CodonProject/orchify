@@ -1,0 +1,223 @@
+.envAnchor {
+  position: relative;
+  flex: none;
+}
+.envTrigger {
+  font-size: 12px;
+  gap: 6px;
+  white-space: nowrap;
+}
+.envTrigger i {
+  height: 17px;
+  width: 17px;
+  border-radius: 50%;
+  mask: radial-gradient(circle, transparent 48%, #000 51%);
+}
+.envPanel {
+  position: absolute;
+  top: calc(100% + 9px);
+  right: -62px;
+  width: min(360px, calc(100vw - 24px));
+  max-height: calc(100dvh - 78px);
+  overflow: auto;
+  scrollbar-width: thin;
+  padding: 12px 14px 16px;
+  z-index: 60;
+  font-size: 14px;
+  line-height: 1.45;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+  overscroll-behavior: contain;
+}
+.envPanel hr {
+  border: none;
+  border-top: 1px solid var(--line);
+  margin: 9px 0;
+}
+.envPanel details {
+  margin: 0;
+  padding: 0;
+  font-size: inherit;
+  color: inherit;
+}
+.envPanel summary::-webkit-details-marker {
+  display: none;
+}
+.envPanel summary:hover {
+  background: var(--soft);
+  border-radius: 8px;
+}
+.envPanel summary > span {
+  color: inherit;
+  padding: 0;
+}
+.envLine {
+  width: 100%;
+  min-height: 31px;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 3px 4px;
+  text-align: left;
+  white-space: nowrap;
+}
+.envLine button {
+  font-size: 12px;
+  padding: 5px;
+}
+.envLine b,
+.envPanel small,
+.envLine code,
+.envLine > span:not(summary span) {
+  font-size: 12px;
+  color: var(--dim);
+  font-weight: 500;
+}
+.envPanel small {
+  display: block;
+  overflow-wrap: anywhere;
+  padding: 3px 4px;
+}
+.envPanel .clip {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.envPanel svg {
+  width: 16px;
+  height: 16px;
+  flex: none;
+}
+.envLine em,
+.envPanel .good {
+  color: #45bf88;
+  font-style: normal;
+}
+.envPanel .removed {
+  color: #ef725f;
+}
+.envPanel details[open] > summary svg:last-child {
+  transform: rotate(90deg);
+}
+.diffList {
+  max-height: 170px;
+  overflow: auto;
+  font-size: 12px;
+  padding: 6px;
+  overflow-wrap: anywhere;
+}
+.diffList code {
+  color: var(--accent);
+}
+.contextBar {
+  background: var(--soft);
+  border-radius: 4px;
+  display: flex;
+  height: 11px;
+  margin: 5px 4px;
+  overflow: hidden;
+}
+.contextBar u {
+  margin-left: auto;
+  background: repeating-linear-gradient(
+    45deg,
+    #8199c653 0 6px,
+    transparent 6px 12px
+  );
+}
+.chart {
+  display: grid;
+  grid-template-columns: repeat(20, minmax(0, 1fr));
+  height: 62px;
+  gap: 2px;
+  margin: 6px 4px;
+  border-bottom: 1px solid var(--line);
+}
+.chart button {
+  display: flex;
+  flex-direction: column-reverse;
+  justify-content: flex-start;
+  gap: 0;
+  background: var(--soft);
+  padding: 0;
+  border-radius: 3px 3px 0 0;
+  overflow: hidden;
+}
+.chart button:hover {
+  filter: brightness(1.35);
+}
+.chart i {
+  width: 100%;
+}
+.legend i {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 2px;
+  margin-right: 5px;
+}
+.envPanel i:first-child {
+  background: #527cff;
+}
+.envPanel i:nth-child(2) {
+  background: #40b7a8;
+}
+.envPanel .counts {
+  font-size: 12px;
+  white-space: normal;
+  justify-content: space-between;
+}
+.envPanel a {
+  color: var(--accent);
+}
+@media (max-width: 800px) {
+  .envPanel {
+    position: fixed;
+    top: 57px;
+    right: 12px;
+  }
+  .envTrigger span {
+    display: none;
+  }
+  .envTrigger {
+    padding: 6px;
+  }
+  header .title {
+    min-width: 0;
+  }
+}
+
+.envShortcuts,
+.runNotice {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+.envShortcuts button,
+.runNotice button {
+  font-size: 12px;
+  border-radius: 9px;
+  padding: 6px 9px;
+  background: var(--soft);
+  color: var(--dim);
+}
+.envShortcuts button:hover,
+.runNotice button:hover {
+  color: var(--text);
+  box-shadow: inset 0 0 0 1px var(--dim);
+}
+.runNotice {
+  margin-bottom: 6px;
+}
+.runNotice button {
+  color: #ebac62;
+}
+[data-theme="light"] .runNotice button {
+  color: #924c07;
+}
+.envPanel .chart:empty {
+  display: none;
+}

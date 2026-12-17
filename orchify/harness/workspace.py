@@ -147,10 +147,16 @@ class Workspace:
             tools may not read or write it.
         ignored_dirs (Optional[Iterable[str]]): Additional directory names to
             skip while searching.
+        protected (Optional[Iterable[Union[str, os.PathLike]]]): Extra files
+            or directories that file tools may not access. Relative entries
+            are resolved against ``root``; absolute entries (for example the
+            application's data directory) are also allowed. Matching entries
+            are rejected by :meth:`resolve` and hidden from search.
 
     Attributes:
         root (Path): Resolved absolute workspace root.
         state_dir (Optional[Path]): Resolved state directory, when supplied.
+        protected_paths (Tuple[Path, ...]): Extra protected paths.
         lock (RWLock): Reader/writer lock shared by tools and commands.
     '''
 
@@ -160,6 +166,7 @@ class Workspace:
         *,
         state_dir: Optional[Union[str, os.PathLike]] = None,
         ignored_dirs: Optional[Iterable[str]] = None,
+        protected: Optional[Iterable[Union[str, os.PathLike]]] = None,
     ) -> None:
         resolved = Path(root).expanduser().resolve()
         if not resolved.is_dir():
@@ -168,6 +175,19 @@ class Workspace:
         self.state_dir = Path(state_dir).expanduser().resolve() if state_dir else None
         if self.state_dir is not None and self.state_dir == self.root:
             raise WorkspaceError('state_dir must not be the workspace root itself')
+        protected_paths: List[Path] = []
+        for entry in protected or ():
+            candidate = Path(entry).expanduser()
+            if not candidate.is_absolute():
+                candidate = self.root / candidate
+            resolved_entry = candidate.resolve(strict=False)
+            if resolved_entry == self.root:
+                raise WorkspaceError('protected path must not be the workspace root itself')
+            if not self._inside(resolved_entry, self.root):
+                # Paths outside the root are already unreachable by file tools.
+                continue
+            protected_paths.append(resolved_entry)
+        self.protected_paths = tuple(protected_paths)
         self._ignored = DISTINGUISHED_IGNORED | frozenset(str(name) for name in (ignored_dirs or ()))
         self.lock = RWLock()
 
@@ -199,6 +219,9 @@ class Workspace:
                 inside_root = False
             if inside_root and self._inside(target, self.state_dir):
                 return 'the harness state directory is protected'
+        for guarded in self.protected_paths:
+            if self._inside(target, guarded):
+                return 'this path is protected'
         return ''
 
     def resolve(self, path: Union[str, os.PathLike] = '.') -> Path:
@@ -264,15 +287,19 @@ class Workspace:
         if self.state_dir is not None and self._inside(self.state_dir, self.root):
             if self._inside(path, self.state_dir):
                 return True
+        for guarded in self.protected_paths:
+            if self._inside(path, guarded):
+                return True
         return False
 
-    @staticmethod
-    def _safe_file(path: Path) -> bool:
-        '''Skip symlinks and non-regular files while searching.'''
+    def _safe_file(self, path: Path) -> bool:
+        '''Skip symlinks, non-regular files and protected paths while searching.'''
         try:
-            return not path.is_symlink() and path.is_file()
+            if path.is_symlink() or not path.is_file():
+                return False
         except OSError:
             return False
+        return not any(self._inside(path, guarded) for guarded in self.protected_paths)
 
     # -- file operations ---------------------------------------------------
 

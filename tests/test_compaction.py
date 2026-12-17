@@ -123,6 +123,30 @@ def test_elision_replaces_only_old_tool_outputs():
     assert result.messages[-3]['content'] == messages[-3]['content']
 
 
+def test_elision_falls_back_inside_keep_recent_turns():
+    """A protected turn may still have oversized tool bodies elided."""
+    messages = _conversation(turns=2, size=400)
+    before = estimate_messages(messages)
+    old_tool = messages[3]
+    replacement = dict(old_tool)
+    replacement['content'] = DEFAULT_ELIDE_MARKER.format(
+        name='lookup', chars=len(old_tool['content'])
+    )
+    saving = estimate_message(old_tool) - estimate_message(replacement)
+    budget = before - max(1, saving - 1)
+    plugin = CompactionPlugin(
+        max_prompt_tokens=budget, reserve_tokens=0,
+        keep_recent=2, stages=('elide_tools',),
+    )
+    result = plugin.compact(messages)
+
+    assert result.elided == 1
+    assert result.after <= budget
+    assert result.messages[3]['content'].startswith('[tool output elided')
+    # The newest tool result is untouched when the fallback reached the target.
+    assert result.messages[7]['content'] == messages[7]['content']
+
+
 def test_drop_turns_keeps_tool_pairs_intact():
     """Whole turns are dropped and a marker is merged into the first kept user turn."""
     messages = _conversation(turns=4, size=200)

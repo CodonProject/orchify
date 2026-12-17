@@ -343,6 +343,48 @@ class CompactionPlugin(Plugin):
         '''Install the middleware on the shared LLM, or defer until ``bind``.'''
         self.middleware(self._middleware)
 
+    def _elide_turns(
+        self,
+        build: _Build,
+        turns: List[List[dict]],
+        protected: set,
+        total: int,
+        target: int,
+    ) -> int:
+        '''Replace elidable tool bodies until ``total`` reaches ``target``.'''
+        for index, turn in enumerate(turns):
+            if index in protected:
+                continue
+            for position, message in enumerate(turn):
+                if total <= target:
+                    break
+                if not _is_role(message, 'tool'):
+                    continue
+                content = _content_text(message)
+                if not content or (
+                    self._elide_prefix and content.startswith(self._elide_prefix)
+                ):
+                    continue
+                name = str(message.get('name') or 'tool')
+                try:
+                    marker = self.elide_marker.format(name=name, chars=len(content))
+                except (KeyError, IndexError, ValueError):
+                    marker = DEFAULT_ELIDE_MARKER.format(name=name, chars=len(content))
+                if not marker or len(marker) >= len(content):
+                    continue
+                replacement = dict(message)
+                replacement['content'] = marker
+                saving = estimate_message(message) - estimate_message(replacement)
+                if saving <= 0:
+                    continue
+                turn[position] = replacement
+                total -= saving
+                build.elided += 1
+                build.elided_tokens += saving
+            if total <= target:
+                break
+        return total
+
     def _build(self, messages: Sequence[dict], tools: Optional[list]) -> _Build:
         '''Run the deterministic stages and return their plan.
 
@@ -398,38 +440,14 @@ class CompactionPlugin(Plugin):
             protected = set(
                 range(max(0, len(turns) - keep_turns), len(turns))
             )
-            total = before
-            for index, turn in enumerate(turns):
-                if index in protected:
-                    continue
-                for position, message in enumerate(turn):
-                    if total <= target:
-                        break
-                    if not _is_role(message, 'tool'):
-                        continue
-                    content = _content_text(message)
-                    if not content or (
-                        self._elide_prefix and content.startswith(self._elide_prefix)
-                    ):
-                        continue
-                    name = str(message.get('name') or 'tool')
-                    try:
-                        marker = self.elide_marker.format(name=name, chars=len(content))
-                    except (KeyError, IndexError, ValueError):
-                        marker = DEFAULT_ELIDE_MARKER.format(name=name, chars=len(content))
-                    if not marker or len(marker) >= len(content):
-                        continue
-                    replacement = dict(message)
-                    replacement['content'] = marker
-                    saving = estimate_message(message) - estimate_message(replacement)
-                    if saving <= 0:
-                        continue
-                    turn[position] = replacement
-                    total -= saving
-                    build.elided += 1
-                    build.elided_tokens += saving
-                if total <= target:
-                    break
+            total = self._elide_turns(build, turns, protected, before, target)
+            # A long persistent run turns every continuation into a new turn,
+            # so a small keep_recent can protect almost the whole transcript.
+            # Before dropping turns, allow elision inside protected turns as a
+            # last resort; the newest turns still keep their conversational
+            # structure and only oversized tool bodies are clipped.
+            if total > target:
+                total = self._elide_turns(build, turns, set(), total, target)
             rest = [message for turn in turns for message in turn]
             build.rest = rest
             if build.elided:

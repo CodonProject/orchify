@@ -83,6 +83,31 @@ def test_workspace_search_ignores_dirs_and_supports_limits(tmp_path):
         ws.grep('(')
 
 
+def test_workspace_protected_paths_are_rejected_and_hidden(tmp_path):
+    '''Extra protected files and directories cannot be read or searched.'''
+    root, _ = _workspace(tmp_path)
+    (root / '.env').write_text('TOKEN=secret', encoding='utf-8')
+    (root / 'app-data').mkdir()
+    (root / 'app-data' / 'state.db').write_text('state', encoding='utf-8')
+    (root / 'src').mkdir()
+    (root / 'src' / 'a.py').write_text('def visible():\n    return 1\n', encoding='utf-8')
+    ws = Workspace(root, protected=('.env', 'app-data'))
+
+    with pytest.raises(WorkspaceError, match='protected'):
+        ws.read_text('.env')
+    with pytest.raises(WorkspaceError, match='protected'):
+        ws.write_text('.env', 'changed')
+    with pytest.raises(WorkspaceError, match='protected'):
+        ws.resolve('app-data/state.db')
+
+    found, _ = ws.glob('**/*')
+    assert found == ['src/a.py']
+    hits, _ = ws.grep('secret')
+    assert hits == []
+    hits, _ = ws.grep('visible', include='*.py')
+    assert hits and hits[0].startswith('src/a.py:')
+
+
 def test_workspace_rejects_symlink_escape(tmp_path):
     '''A symlink inside the root cannot be used to escape it.'''
     root, ws = _workspace(tmp_path)

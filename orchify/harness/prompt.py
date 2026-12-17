@@ -58,7 +58,14 @@ def build_system_prompt(
         '- File tools are confined to the workspace root. Never try to escape it '
         'with absolute paths, "..", symlinks, or shell tricks.',
         '- The .git directory and the harness state directory are protected from '
-        'file tools and hidden from search. Do not attempt to read or modify them.',
+        'file tools and hidden from search. Do not attempt to read or modify them.'
+        + (
+            ' Additional protected paths: '
+            + ', '.join(workspace.display(path) for path in workspace.protected_paths)
+            + '.'
+            if workspace.protected_paths
+            else ''
+        ),
         '- If a tool is missing or a call is denied, respect that decision. Do not '
         'try to achieve the same side effect through another tool or command.',
         '- Policy is enforced in code, not by this prompt. Compaction may shorten '
