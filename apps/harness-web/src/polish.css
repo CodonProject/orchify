@@ -66,6 +66,48 @@ main:has(.feed.empty) {
 [data-theme="light"] .model b.purple {
   color: #7738c8;
 }
+.controls > button.research.on {
+  color: #bb91ff;
+  background: color-mix(in srgb, #bb91ff 12%, transparent);
+}
+[data-theme="light"] .controls > button.research.on {
+  color: #7738c8;
+  background: color-mix(in srgb, #7738c8 10%, transparent);
+}
+.catalog {
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 10px 12px;
+  margin: 8px 0 12px;
+  background: color-mix(in srgb, var(--soft) 55%, transparent);
+}
+.catalog small {
+  display: block;
+  color: var(--dim);
+  font-size: 12px;
+  line-height: 1.5;
+  margin-top: 4px;
+}
+.catalog .bar small {
+  margin: 0;
+  white-space: nowrap;
+}
+.catalogBrowse {
+  margin: 8px 0 12px;
+}
+.catalogBrowse summary {
+  cursor: pointer;
+  color: var(--dim);
+  font-size: 13px;
+  padding: 4px 0;
+}
+.catalogBrowse input {
+  margin: 8px 0;
+}
+.catalogBrowse .option {
+  border-bottom: 1px solid var(--line);
+  border-radius: 0;
+}
 .starters {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
@@ -667,6 +709,14 @@ main:has(.feed.empty) {
   padding: 5px 0;
   color: var(--quiet);
 }
+.liveReply {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--quiet);
+  font-size: 13px;
+  padding: 6px 0;
+}
 .assistant .step:hover,
 .assistant .thinking summary:hover,
 .assistant .logSummary:hover {
@@ -836,4 +886,448 @@ main:has(.feed.empty) {
   .settingsPage .navLinks button svg {
     display: none;
   }
+}
+
+/* Assistant transcript: WorkBuddy-style quiet layout */
+.assistant .speaker {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+}
+.assistant .speaker .brandMark {
+  width: 26px;
+  height: 26px;
+  margin-top: 1px;
+}
+.speakerText {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+.speakerText > b {
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.35;
+}
+.speakerStatus {
+  align-self: flex-start;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0;
+  color: var(--quiet);
+  font-size: 12px;
+  line-height: 1.7;
+  border-radius: 6px;
+}
+.speakerStatus:hover:not(:disabled) {
+  color: var(--text);
+  background: none;
+}
+.speakerStatus svg:last-child {
+  opacity: 0.7;
+}
+.assistant .trace {
+  margin: 10px 0 6px;
+}
+.assistant .traceSummary {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 0;
+  color: var(--dim);
+  font-size: 13px;
+  list-style: none;
+  cursor: pointer;
+}
+.assistant .traceSummary::-webkit-details-marker,
+.assistant .traceStep > summary::-webkit-details-marker,
+.assistant .traceRaw > summary::-webkit-details-marker,
+.assistant .thinking > summary::-webkit-details-marker {
+  display: none;
+}
+.traceSummary small {
+  color: var(--quiet);
+  font-size: 11px;
+}
+.traceSummary:hover {
+  color: var(--text);
+}
+.traceSummary > svg:last-child,
+.traceStep > summary > svg:last-child {
+  flex: none;
+  margin-left: 2px;
+  transition: transform 0.15s;
+}
+.trace[open] > .traceSummary > svg:last-child,
+.traceStep[open] > summary > svg:last-child {
+  transform: rotate(90deg);
+}
+.assistant .traceSummary > svg:first-child {
+  margin-left: 1px;
+}
+.traceBody {
+  margin: 2px 0 2px 7px;
+  max-height: 360px;
+  overflow: auto;
+  scrollbar-width: thin;
+}
+.traceStep > summary {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 5px 0;
+  color: var(--dim);
+  font-size: 13px;
+  cursor: pointer;
+  list-style: none;
+}
+.traceStep > summary > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.traceStep > summary:hover {
+  color: var(--text);
+}
+.traceStep.error > summary {
+  color: #ef894c;
+}
+.traceDetail {
+  margin: 0 0 8px 21px;
+}
+.traceDetail pre {
+  margin: 6px 0;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--bg) 78%, var(--box));
+  border: 1px solid var(--line);
+  color: var(--text);
+  font-size: 12px;
+  line-height: 1.55;
+  max-height: 240px;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.traceRaw {
+  margin-top: 4px;
+}
+.traceRaw > summary {
+  color: var(--quiet);
+  font-size: 12px;
+  padding: 4px 0;
+  cursor: pointer;
+  list-style: none;
+}
+.traceRaw[open] > summary {
+  margin-bottom: 4px;
+}
+.traceRaw .events {
+  max-height: 240px;
+}
+.assistant .thinking {
+  margin: 2px 0 4px;
+}
+.assistant .thinking > summary {
+  color: var(--dim);
+  font-size: 13px;
+}
+.assistant .thinking > summary:hover {
+  color: var(--text);
+}
+.assistant .thinking pre {
+  color: var(--dim);
+  font-size: 13px;
+  line-height: 1.65;
+  max-height: 260px;
+  overflow: auto;
+  white-space: pre-wrap;
+}
+
+/* Progress tech tree */
+.dialog.progressDialog {
+  width: min(960px, 96vw);
+}
+.progressDialog .inside {
+  padding-bottom: 24px;
+}
+.progressPicker {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 4px 0 12px;
+  font-size: 12px;
+  color: var(--dim);
+}
+.progressSummary {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin: 10px 0 8px;
+}
+.progressBar {
+  flex: 1;
+  height: 6px;
+  border-radius: 99px;
+  background: var(--line);
+  overflow: hidden;
+  min-width: 80px;
+}
+.progressBar i {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: linear-gradient(90deg, #5fd3a5, #7c9cff);
+  transition: width 0.3s ease;
+}
+.progressCount {
+  font-size: 12px;
+  color: var(--dim);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.progressLegend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  font-size: 12px;
+  color: var(--dim);
+  margin-bottom: 6px;
+}
+.progressLegend span {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.progressLegend i {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  display: inline-block;
+  background: var(--quiet);
+}
+.progressLegend .complete i {
+  background: #58c897;
+}
+.progressLegend .start i {
+  background: var(--accent);
+}
+.progressLegend .pending i {
+  background: color-mix(in srgb, var(--dim) 55%, transparent);
+}
+.progressLegend .block i {
+  background: #ef894c;
+}
+.techScroll {
+  overflow: auto;
+  margin: 8px -4px 0;
+  padding: 12px 4px 14px;
+  border-top: 1px solid var(--line);
+  scrollbar-width: thin;
+}
+.techTree {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  align-items: flex-start;
+  min-width: max-content;
+}
+.techEdges {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  overflow: visible;
+  pointer-events: none;
+}
+.techEdge {
+  fill: none;
+  stroke: var(--line);
+  stroke-width: 1.2;
+}
+.techEdge.complete {
+  stroke: color-mix(in srgb, #58c897 45%, var(--line));
+}
+.techEdge.start {
+  stroke: color-mix(in srgb, var(--accent) 55%, var(--line));
+}
+.techEdge.pending {
+  stroke: var(--line);
+  stroke-dasharray: 3 4;
+}
+.techEdge.block {
+  stroke: color-mix(in srgb, #ef894c 45%, var(--line));
+}
+.techBranch {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  align-items: flex-start;
+  gap: 44px;
+}
+.techChildren {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.techNode {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  width: 224px;
+  min-height: 58px;
+  flex: none;
+  padding: 10px 12px;
+  text-align: left;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: var(--soft);
+  color: var(--text);
+  transition:
+    border-color 0.15s,
+    transform 0.15s,
+    box-shadow 0.15s,
+    background 0.15s;
+}
+.techNode:hover {
+  transform: translateY(-1px);
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--line));
+}
+.techNode.selected {
+  outline: 2px solid color-mix(in srgb, var(--accent) 65%, transparent);
+  outline-offset: 1px;
+}
+.techNode .techGlyph {
+  flex: none;
+  width: 24px;
+  height: 24px;
+  border-radius: 8px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: color-mix(in srgb, var(--text) 6%, transparent);
+  color: var(--dim);
+}
+.techNode .techLabel {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.techNode .techLabel small {
+  font-size: 10px;
+  letter-spacing: 0.08em;
+  color: var(--quiet);
+}
+.techNode .techLabel b {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  font-size: 12.5px;
+  font-weight: 560;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.techNode .techLabel em {
+  font-style: normal;
+  font-size: 11px;
+  color: var(--dim);
+}
+.techNode.goal {
+  width: 236px;
+}
+.techNode.complete {
+  border-color: color-mix(in srgb, #58c897 35%, var(--line));
+  background: linear-gradient(
+    135deg,
+    color-mix(in srgb, #58c897 13%, var(--soft)),
+    var(--soft) 62%
+  );
+}
+.techNode.complete .techGlyph {
+  color: #58c897;
+  background: color-mix(in srgb, #58c897 15%, transparent);
+}
+.techNode.complete .techLabel em {
+  color: #58c897;
+}
+.techNode.start {
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--line));
+  background: linear-gradient(
+    135deg,
+    color-mix(in srgb, var(--accent) 16%, var(--soft)),
+    var(--soft) 62%
+  );
+  box-shadow: 0 0 24px color-mix(in srgb, var(--accent) 16%, transparent);
+}
+.techNode.start .techGlyph {
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+}
+.techNode.start .techLabel em {
+  color: var(--accent);
+}
+.techNode.pending {
+  border-style: dashed;
+  background: color-mix(in srgb, var(--soft) 42%, transparent);
+  color: var(--dim);
+}
+.techNode.pending .techGlyph {
+  color: var(--quiet);
+}
+.techNode.block {
+  border-color: color-mix(in srgb, #ef894c 50%, var(--line));
+  background: color-mix(in srgb, #ef894c 8%, var(--soft));
+}
+.techNode.block .techGlyph,
+.techNode.block .techLabel em {
+  color: #ef894c;
+}
+.techNode.placeholder {
+  opacity: 0.78;
+}
+[data-theme="light"] .techNode.complete .techLabel em,
+[data-theme="light"] .techNode.complete .techGlyph {
+  color: #157455;
+}
+[data-theme="light"] .techNode.start .techGlyph,
+[data-theme="light"] .techNode.start .techLabel em {
+  color: #4658c4;
+}
+.progressDetail {
+  margin-top: 12px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--soft) 45%, transparent);
+}
+.progressDetail small {
+  display: block;
+  color: var(--quiet);
+  font-size: 11px;
+  letter-spacing: 0.04em;
+}
+.progressDetail b {
+  display: block;
+  margin: 4px 0 6px;
+  font-size: 14px;
+  font-weight: 560;
+  line-height: 1.5;
+}
+.progressDetail p {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.65;
+  color: var(--dim);
+  white-space: pre-wrap;
+  max-height: 140px;
+  overflow: auto;
+}
+.progressHint {
+  margin-top: 12px !important;
+  font-size: 12px !important;
 }

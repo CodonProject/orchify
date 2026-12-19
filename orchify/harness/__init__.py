@@ -96,7 +96,6 @@ from orchify.harness.verifier import (
     VerificationResult,
     Verifier,
 )
-from orchify.harness.workspace import Workspace, WorkspaceError
 from orchify.harness.workflows import (
     ResearchWorkflow,
     ResearchWorkflowError,
@@ -168,9 +167,7 @@ __all__ = [
     'Verifier',
     'WorkerResult',
     'WorkerSpec',
-    'Workspace',
     'WorkspaceArtifactStore',
-    'WorkspaceError',
     'build_system_prompt',
     'build_tools',
     'calibrate_verifiers',

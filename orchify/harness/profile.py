@@ -8,10 +8,10 @@ from typing import Any, Callable, Dict, Mapping, Optional, Protocol, Tuple, Unio
 
 from orchify.harness.artifacts import ArtifactStore
 from orchify.harness.eval import EvalRecord
-from orchify.harness.permissions import PermissionPolicy
+from orchify.permissions import PermissionPolicy
 from orchify.harness.toolspec import ToolPack
 from orchify.harness.verifier import Verifier
-from orchify.harness.workspace import Workspace
+from orchify.workspace import Workspace
 from orchify.tool import Tool
 
 

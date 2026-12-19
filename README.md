@@ -29,6 +29,7 @@ A Python framework for building LLM-powered AI agent orchestration systems.
 - [Async Tools and the Result Cache](#async-tools-and-the-result-cache)
 - [MCP Tools](#mcp-tools)
 - [Context and Cost Plugins](#context-and-cost-plugins)
+- [Workspace File Tools Plugin](#workspace-file-tools-plugin)
 - [Cost Visibility](#cost-visibility)
 - [Persistence and Resume](#persistence-and-resume)
 - [Telemetry](#telemetry)
@@ -865,6 +866,37 @@ zero-argument factory returning any of those. `orchify plugins` lists what is
 installed, `orchify plugins --load` imports and loads them and reports broken
 ones as `plugin:error` events instead of failing the whole app.
 
+## Workspace File Tools Plugin
+
+The workspace file tools (`read_file`, `write_file`, `edit_file`,
+`apply_patch`, `glob`, `grep`) are shipped as the official
+`FileToolsPlugin` in `orchify.plugins`. The plugin binds to one
+`Workspace`; create the workspace with optional permission options and the
+tools enforce them at the file boundary:
+
+```python
+from orchify import Agent, Workspace, orchify_plugins
+from orchify.plugins import FileToolsPlugin
+
+workspace = Workspace('.', permission='workspace_write')  # or read_only
+orchify_plugins.register(FileToolsPlugin(workspace))
+
+agent = Agent(
+    name="editor",
+    llm=model,
+    plugins=['file_tools'],
+)
+```
+
+`Workspace(..., permission=...)` accepts `read_only`, `workspace_write`,
+`full_access`, or a custom `permission_policy=PermissionPolicy(...)`; a
+session or harness that receives such a workspace inherits that policy.
+Harness profiles still use `build_file_tools()` from the same plugin module,
+so there is one implementation of the file tools. `FileToolsPlugin` can be
+constructed multiple times for different workspaces: pass a unique `name=...`
+and use that instance id with the plugin manager. Use
+`FileToolsPlugin(root, tools=['read_file', 'glob'])` to expose a subset.
+
 ## Cost Visibility
 
 Even without `CostPlugin`, every finished run records what it cost:
@@ -1488,7 +1520,7 @@ profile manages its own policy (the research profile does).
 
 * `Session.permission` is one of:
   * `read_only` — `read_file`, `glob`, `grep`;
-  * `workspace_write` (default) — reads plus `write_file` / `edit_file`, no shell;
+  * `workspace_write` (default) — reads plus `write_file` / `edit_file` / `apply_patch`, no shell;
   * `full_access` — adds `run_command`. Commands run with the local user
     account and can reach paths outside the workspace; this is not an OS
     sandbox.
@@ -1497,6 +1529,26 @@ profile manages its own policy (the research profile does).
   unlisted tools are denied.
 * File tools are confined to the workspace root and cannot access `.git` or
   the session state directory. Writes use atomic replace and preserve CRLF.
+* `apply_patch` applies one validated patch across files: `*** Add File`,
+  `*** Update File` (context/add/remove hunks, optional `*** Move to`) and
+  `*** Delete File` blocks wrapped in `*** Begin Patch` / `*** End Patch`.
+  A syntax error or any hunk that does not match exactly one location rejects
+  the whole patch before writing; `edit_file` remains for a single exact
+  replacement.
+* `Workspace` and `WorkspaceError` are part of the core library now: import
+  them from `orchify` or `orchify.workspace`. The old module path
+  `orchify.harness.workspace` remains as a compatibility re-export, but
+  `orchify.harness` no longer re-exports `Workspace` or `WorkspaceError`.
+* Permission control is an optional workspace option:
+  `Workspace(root, permission='read_only')`, `permission='workspace_write'`,
+  `permission='full_access'`, or a custom
+  `permission_policy=PermissionPolicy(...)`. File operations check the
+  workspace policy (a `deny` raises `WorkspaceError`; `ask` is left to the
+  Agent/harness approval layer), and a harness `Session` given such a
+  workspace inherits its policy when no explicit `permission` /
+  `permission_policy` is passed. `PermissionPolicy`, `PermissionRule` and
+  `preset_policy` live in `orchify.permissions` (also exported from `orchify`);
+  `orchify.harness.permissions` keeps re-exporting them for compatibility.
 * `PermissionPolicy` / `PermissionRule` expose custom allow/ask/deny rules
   with optional path scopes. Rules are enforced in code before every call and
   again inside the workspace when the effect is applied. An `ask` decision is

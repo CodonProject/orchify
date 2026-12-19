@@ -8,7 +8,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from orchify.harness.permissions import PermissionPolicy, PermissionRule, preset_policy
 from orchify.harness.shell import run_command
 from orchify.harness.tools import build_tools
-from orchify.harness.workspace import Workspace, WorkspaceError
+from orchify.workspace import Workspace, WorkspaceError
 
 
 def _workspace(tmp_path):
@@ -166,10 +166,13 @@ def test_permission_presets_paths_and_strictest_action(tmp_path):
 
 
 def test_tools_read_write_edit_glob_grep(tmp_path):
-    '''The six harness tools operate through the workspace.'''
+    '''The built-in harness tools operate through the workspace.'''
     root, ws = _workspace(tmp_path)
     tools = build_tools(ws, command_timeout=5.0, command_output_chars=500)
-    assert set(tools) == {'read_file', 'write_file', 'edit_file', 'glob', 'grep', 'run_command'}
+    assert set(tools) == {
+        'read_file', 'write_file', 'edit_file', 'apply_patch',
+        'glob', 'grep', 'run_command',
+    }
 
     written = tools['write_file'].execute(path='src/a.py', content='one\ntwo\n')
     assert 'Wrote 8 characters' in written

@@ -129,6 +129,17 @@ def shutdown_tool_executor(wait: bool = True) -> None:
 
 
 REQUEST_PARAMS = {'model', 'temperature', 'top_p', 'json_format', 'max_tokens', 'thinking', 'effort'}
+UNLIMITED_STEPS = 1_000_000_000
+
+
+def _is_multimodal_tool_result(value: Any) -> bool:
+    '''True for an OpenAI-style content-parts list containing an image.'''
+    return (
+        isinstance(value, list)
+        and bool(value)
+        and all(isinstance(part, dict) for part in value)
+        and any(part.get('type') in ('image_url', 'input_image') for part in value)
+    )
 
 
 class Agent:
@@ -533,6 +544,21 @@ class Agent:
             Tuple[str, Dict[str, Any]]: The text handed to the model, and event
             payload extras describing the truncation (empty when nothing changed).
         '''
+        if _is_multimodal_tool_result(result):
+            # A tool may return text + image content parts.  Images are passed
+            # through to the provider untouched; only oversized text is
+            # shortened so a screen observation cannot bloat the context.
+            limit = self.tool_result_limit
+            parts: List[Any] = []
+            for part in result:
+                if isinstance(part, dict) and part.get('type') == 'text':
+                    text = str(part.get('text', ''))
+                    if limit > 0 and len(text) > limit:
+                        text = text[: max(1, limit - 40)] + '\n...[truncated]'
+                    parts.append({'type': 'text', 'text': text})
+                else:
+                    parts.append(part)
+            return parts, {}
         if not isinstance(result, str):
             # Structured results (for example an MCP tool's structuredContent)
             # are not valid message content, so render them as JSON text.
@@ -919,7 +945,7 @@ class Agent:
     def run(
         self,
         user_input: Union[str, List[Dict[str, Any]]],
-        max_steps: Union[int, Dict[str, Any]] = 5,
+        max_steps: Union[int, None, Dict[str, Any]] = 5,
         run_id: Optional[str] = None,
         turn_id: Optional[str] = None,
         messages: Optional[List[Dict[str, Any]]] = None,
@@ -936,8 +962,8 @@ class Agent:
             user_input (Union[str, List[Dict[str, Any]]]): The user message that
                 starts the run. Pass a list of content parts (see
                 ``orchify.multimodal``) to send images alongside text.
-            max_steps (Union[int, Dict[str, Any]]): Step budget, or a dict of run
-                options.
+            max_steps (Union[int, None, Dict[str, Any]]): Step budget, or a dict
+                of run options.  ``None`` or ``0`` means no step limit.
             run_id (Optional[str]): Explicit run handle.
             turn_id (Optional[str]): Legacy alias of ``run_id``.
             messages (Optional[List[Dict[str, Any]]]): Custom starting history for
@@ -961,8 +987,12 @@ class Agent:
             if 'messages' in opts:
                 messages = opts.pop('messages')
             llm_kwargs.update(opts)
+        if max_steps is None or (
+            isinstance(max_steps, int) and not isinstance(max_steps, bool) and max_steps == 0
+        ):
+            max_steps = UNLIMITED_STEPS
         if not isinstance(max_steps, int) or isinstance(max_steps, bool) or max_steps < 1:
-            raise ValueError(f'max_steps must be a positive integer, got {max_steps!r}')
+            raise ValueError(f'max_steps must be a positive integer, None, or 0, got {max_steps!r}')
         reporter = getattr(self.llm, 'missing_credentials', None)
         missing = reporter() if callable(reporter) else None
         if missing:
@@ -2362,7 +2392,7 @@ class Agent:
 
                             cached = bool(getattr(t_tool, 'last_cached', False))
 
-                            if not isinstance(res, str):
+                            if not isinstance(res, str) and not _is_multimodal_tool_result(res):
                                 res = json.dumps(res, ensure_ascii=False)
                         except Exception as e:
                             res = f"Error executing tool '{t_name}': {str(e)}"
@@ -2432,6 +2462,20 @@ class Agent:
                                     'original_chars': truncation.get('original_chars', 0),
                                     'path': truncation.get('path', '')})
 
+                event_result = result
+                if _is_multimodal_tool_result(result):
+                    text_parts = [
+                        str(part.get('text', ''))
+                        for part in result
+                        if isinstance(part, dict) and part.get('type') == 'text'
+                    ]
+                    payload['images'] = sum(
+                        1 for part in result
+                        if isinstance(part, dict)
+                        and part.get('type') in ('image_url', 'input_image')
+                    )
+                    event_result = '\n'.join(text_parts)
+
                 working_messages.append({
                     'role': 'tool',
                     'tool_call_id': tool_id,
@@ -2448,7 +2492,7 @@ class Agent:
                     turn_id=turn_id,
                     tool_id=tool_id,
                     tool_name=t_name or tool_name,
-                    result=result,
+                    result=event_result,
                     payload=payload,
                     turn=step
                 )

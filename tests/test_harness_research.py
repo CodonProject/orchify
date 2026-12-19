@@ -12,9 +12,9 @@ from orchify.harness import (
     Provenance,
     Session,
     SessionError,
-    Workspace,
     WorkspaceArtifactStore,
 )
+from orchify.workspace import Workspace
 from orchify.harness.profiles import research as research_module
 from orchify.harness.profiles.research import (
     FetchedPage,

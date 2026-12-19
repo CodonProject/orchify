@@ -114,7 +114,10 @@ class PluginManager:
         else:
             raise PluginError(f'Invalid plugin registration: {plugin!r}')
 
-        name = cls.name or cls.__name__
+        # An instance may override `name` (for example two FileToolsPlugin
+        # instances bound to different workspaces); key the registry by the
+        # instance id in that case so both can be registered at once.
+        name = instance.id if instance is not None else (cls.name or cls.__name__)
         if name in self.plugins or name in self._registry:
             raise PluginError(f"Plugin '{name}' is already registered.")
 

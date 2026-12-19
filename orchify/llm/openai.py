@@ -3,6 +3,7 @@ import asyncio
 import hashlib
 import os
 import random
+import ssl
 import httpx
 from urllib.parse import urlsplit
 
@@ -67,7 +68,11 @@ def _is_retryable(exc: Exception) -> bool:
     '''429/5xx and any transport error (including timeouts) are transient.'''
     if isinstance(exc, httpx.HTTPStatusError):
         return exc.response.status_code in RETRYABLE_STATUS
-    return isinstance(exc, httpx.TransportError)
+    if isinstance(exc, httpx.TransportError):
+        return True
+    # Some transports surface TLS/connection failures unwrapped (e.g. a proxy
+    # resetting a connection: ssl.SSLError "DECRYPTION_FAILED_OR_BAD_RECORD_MAC").
+    return isinstance(exc, (ssl.SSLError, ConnectionError, TimeoutError))
 
 
 def _retry_delay(attempt: int, exc: Exception) -> float:
@@ -266,7 +271,8 @@ class OpenAICompat(LLMInterface):
                     produced = True
                     yield line
                 return
-            except (httpx.HTTPStatusError, httpx.TransportError) as exc:
+            except (httpx.HTTPStatusError, httpx.TransportError, ssl.SSLError,
+                    ConnectionError, TimeoutError) as exc:
                 max_retries = _read_int_env('ORCHIFY_LLM_MAX_RETRIES', 2)
                 if produced or attempt >= max_retries or not _is_retryable(exc):
                     raise

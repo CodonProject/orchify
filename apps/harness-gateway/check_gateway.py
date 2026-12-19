@@ -814,3 +814,313 @@ def test_respect_approval_while_running(monkeypatch):
     s.control(r["id"], "stop", {})
     wait(r)
     assert r["state"] == "stopped"
+
+
+def test_deep_research_mode(monkeypatch):
+    import contextlib, socket
+
+    monkeypatch.setattr(
+        socket, "getaddrinfo", lambda *_: [(0, 0, 0, 0, ("8.8.8.8", 443))]
+    )
+
+    @contextlib.contextmanager
+    def fake_stream(method, url, **kw):
+        if "duckduckgo" in url:
+            body = (
+                '<div class="result"><a class="result__a" '
+                'href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.org%2Fpaper">'
+                'Example Paper</a><a class="result__snippet">A useful finding</a></div>'
+            )
+        else:
+            body = "<title>Example</title><p>orchify evidence</p>"
+        yield s.httpx.Response(
+            200, text=body, request=s.httpx.Request(method, url)
+        )
+
+    monkeypatch.setattr(s.httpx, "stream", fake_stream)
+
+    def call(name, **kwargs):
+        return [final("", [tool_call(name, s.json.dumps(kwargs))])]
+
+    model = FakeLLM(
+        [
+            call("web_search", query="orchify evidence"),
+            call("web_read", url="https://example.org/paper"),
+            call(
+                "write_file",
+                path="research-report.md",
+                content="# Findings\n\norchify evidence\n",
+            ),
+            call("stop_persistent", answer="finished without presenting a report"),
+            [final("still researching\n\n我将继续研究下去\n[CONTINUE]")],
+        ]
+    )
+    monkeypatch.setattr(s, "adapter", lambda *_: model)
+    sid = s.config("sessions", {})["id"]
+    r = s.launch(
+        sid,
+        "research this",
+        dict(
+            c,
+            mode="research",
+            tools=s.RESEARCH_TOOLS,
+            requests=20,
+            tokens=20000,
+            interval=1,
+        ),
+        [],
+        s.uid(),
+    )
+    wait(r, "waiting")
+    s.control(r["id"], "stop", {})
+    wait(r)
+    assert r["state"] == "stopped", (
+        r["state"],
+        r.get("error"),
+        r["events"],
+    )
+    assert r["config"]["persistent"] == "harness"
+    assert r["config"]["unlimited"] is True
+    system = model.calls[0]["messages"][0]["content"]
+    assert "Deep research mode is active" in system
+    assert "Never call stop_persistent" in system
+    results = [e["text"] for e in r["events"] if e["type"] == "result"]
+    assert any("URL: https://example.org/paper" in text for text in results)
+    assert any("Research mode keeps running" in text for text in results)
+    checkpoints = [e for e in r["events"] if e["type"] == "checkpoint"]
+    assert checkpoints and checkpoints[-1]["text"] == "still researching"
+    assert (s.WORK / "research-report.md").read_text() == (
+        "# Findings\n\norchify evidence\n"
+    )
+
+
+def test_deep_research_ignores_done_marker(monkeypatch):
+    model = FakeLLM([[final("still researching [DONE]")]])
+    monkeypatch.setattr(s, "adapter", lambda *_: model)
+    r = s.launch(
+        s.config("sessions", {})["id"],
+        "research",
+        dict(c, mode="research", interval=0, tools=s.RESEARCH_TOOLS),
+        [],
+        s.uid(),
+    )
+    wait(r)
+    assert (r["state"], r["answer"]) == ("limited", "still researching"), (
+        r["state"],
+        r.get("error"),
+        r["events"],
+    )
+    assert "本轮没有新的进展" in (r.get("error") or "")
+    checkpoints = [e for e in r["events"] if e["type"] == "checkpoint"]
+    assert checkpoints and "[DONE]" not in checkpoints[0]["text"]
+
+
+def test_persistent_tool_calls_do_not_use_request_rounds(monkeypatch):
+    (s.WORK / "test.txt").write_text("ok")
+
+    def call(name, **kwargs):
+        return [final("", [tool_call(name, s.json.dumps(kwargs))])]
+
+    model = FakeLLM(
+        [
+            call("read_file", path="test.txt"),
+            call("read_file", path="test.txt"),
+            call("read_file", path="test.txt"),
+            call("read_file", path="test.txt"),
+            [final("done [DONE]")],
+        ]
+    )
+    monkeypatch.setattr(s, "adapter", lambda *_: model)
+    r = s.launch(
+        s.config("sessions", {})["id"],
+        "read four times",
+        dict(
+            c,
+            persistent="harness",
+            interval=0,
+            requests=1,
+            tokens=20000,
+            cap=512,
+            tools=["read_file"],
+        ),
+        [],
+        s.uid(),
+    )
+    wait(r)
+    assert (r["state"], r["answer"]) == ("done", "done"), (
+        r["state"],
+        r.get("error"),
+        r["events"],
+    )
+    assert r["usage"]["requests"] == 1
+    assert r["usage"]["tools"] == 4
+    assert len(model.calls) == 5
+
+
+def test_catalog_model_limits():
+    s.items["providers"]["cat"] = dict(
+        s.items["providers"]["test"],
+        id="cat",
+        name="目录模型",
+        model="gpt-4o",
+        models=["gpt-4o", "deepseek-chat"],
+    )
+    try:
+        first = dict(c, provider="cat", model="gpt-4o", window=32768, cap=4096)
+        s.validate(first, [])
+        assert (first["window"], first["cap"]) == (128000, 16384)
+        second = dict(
+            c, provider="cat", model="deepseek-chat", window=32768, cap=4096
+        )
+        s.validate(second, [])
+        assert (second["window"], second["cap"]) == (1000000, 200000)
+    finally:
+        s.items["providers"].pop("cat", None)
+
+
+def test_background_command_wait(monkeypatch):
+    import sys
+
+    def call(name, **kwargs):
+        return [final("", [tool_call(name, s.json.dumps(kwargs))])]
+
+    py = sys.executable
+    model = FakeLLM(
+        [
+            call(
+                "start_command",
+                command=(
+                    f'"{py}" -c "import time; print(\'bg-first\', flush=True); '
+                    "time.sleep(0.4); print('bg-second', flush=True)\""
+                ),
+            ),
+            call("wait_command", process_id="cmd-1", timeout=20),
+            [final("done [DONE]")],
+        ]
+    )
+    monkeypatch.setattr(s, "adapter", lambda *_: model)
+    r = s.launch(
+        s.config("sessions", {})["id"],
+        "run a background command",
+        dict(
+            c,
+            commandPolicy="full",
+            tools=["start_command", "wait_command"],
+            requests=5,
+            tokens=4000,
+        ),
+        [],
+        s.uid(),
+    )
+    wait(r)
+    assert r["state"] == "done" and r["answer"] == "done", (
+        r["state"],
+        r.get("error"),
+        r["events"],
+    )
+    results = [e["text"] for e in r["events"] if e["type"] == "result"]
+    assert any('"id": "cmd-1"' in text for text in results)
+    assert any(
+        '"state": "exited"' in text
+        and "bg-first" in text
+        and "bg-second" in text
+        for text in results
+    ), results
+
+
+def test_background_command_status_and_stop(monkeypatch):
+    import sys
+
+    def call(name, **kwargs):
+        return [final("", [tool_call(name, s.json.dumps(kwargs))])]
+
+    py = sys.executable
+    model = FakeLLM(
+        [
+            call(
+                "start_command",
+                command=(
+                    f'"{py}" -c "import time; print(\'sleeper\', flush=True); '
+                    'time.sleep(30)"'
+                ),
+            ),
+            call("command_status", process_id="cmd-1"),
+            call("wait_command", process_id="cmd-1", timeout=0.2),
+            call("stop_command", process_id="cmd-1"),
+            [final("done [DONE]")],
+        ]
+    )
+    monkeypatch.setattr(s, "adapter", lambda *_: model)
+    r = s.launch(
+        s.config("sessions", {})["id"],
+        "manage a background command",
+        dict(
+            c,
+            commandPolicy="full",
+            tools=[
+                "start_command",
+                "wait_command",
+                "command_status",
+                "stop_command",
+            ],
+            requests=8,
+            tokens=5000,
+        ),
+        [],
+        s.uid(),
+    )
+    wait(r)
+    assert r["state"] == "done" and r["answer"] == "done", (
+        r["state"],
+        r.get("error"),
+        r["events"],
+    )
+    results = [e["text"] for e in r["events"] if e["type"] == "result"]
+    assert any('"state": "running"' in text for text in results), results
+    assert any('"state": "stopped"' in text for text in results), results
+
+
+def test_apply_patch_tool(monkeypatch):
+    def call(name, **kwargs):
+        return [final("", [tool_call(name, s.json.dumps(kwargs))])]
+
+    (s.WORK / "patch-source.txt").write_text("ok\n", encoding="utf-8")
+    patch = "\n".join(
+        [
+            "*** Begin Patch",
+            "*** Add File: research/patch-new.md",
+            "+hello",
+            "*** Update File: patch-source.txt",
+            "@@",
+            "-ok",
+            "+OK",
+            "*** End Patch",
+        ]
+    )
+    model = FakeLLM(
+        [call("apply_patch", patch=patch), [final("patched [DONE]")]]
+    )
+    monkeypatch.setattr(s, "adapter", lambda *_: model)
+    r = s.launch(
+        s.config("sessions", {})["id"],
+        "apply a patch",
+        dict(
+            c,
+            commandPolicy="full",
+            tools=["apply_patch"],
+            requests=5,
+        ),
+        [],
+        s.uid(),
+    )
+    wait(r)
+    assert (r["state"], r["answer"]) == ("done", "patched"), (
+        r["state"],
+        r.get("error"),
+        r["events"],
+    )
+    assert (s.WORK / "research/patch-new.md").read_text() == "hello\n"
+    assert (s.WORK / "patch-source.txt").read_text() == "OK\n"
+    diffs = [e for e in r["events"] if e["type"] == "diff"]
+    assert any(e.get("path") == "research/patch-new.md" for e in diffs)
+    assert any(e.get("path") == "patch-source.txt" for e in diffs)

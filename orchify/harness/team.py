@@ -39,7 +39,7 @@ from orchify.harness.verifier import (
     VerificationContext,
     VerificationResult,
 )
-from orchify.harness.workspace import Workspace
+from orchify.workspace import Workspace
 from orchify.harness.isolation import (
     IsolationError,
     MergeConflict,

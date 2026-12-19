@@ -28,7 +28,7 @@ from orchify.harness.artifacts import (
     Provenance,
     WorkspaceArtifactStore,
 )
-from orchify.harness.permissions import PermissionPolicy, PermissionRule
+from orchify.permissions import PermissionPolicy, PermissionRule
 from orchify.harness.profile import (
     ContextPolicy,
     ProfileBundle,

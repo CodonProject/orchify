@@ -24,10 +24,10 @@ from orchify.harness import (
     ToolPack,
     ToolSpec,
     VerificationResult,
-    Workspace,
     WorkspaceArtifactStore,
     resolve_profile,
 )
+from orchify.workspace import Workspace
 from orchify.harness.toolspec import ResourceBinding
 from orchify.testing import FakeLLM, final, tool_call
 

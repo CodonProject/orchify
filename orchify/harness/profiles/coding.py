@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Dict, Optional, Tuple
 
 from orchify.harness.artifacts import WorkspaceArtifactStore
-from orchify.harness.permissions import PermissionPolicy, preset_policy
+from orchify.permissions import PRESETS, PermissionPolicy, preset_policy
 from orchify.harness.profile import (
     ContextPolicy,
     ProfileBundle,
@@ -22,7 +22,7 @@ from orchify.tool import Tool
 _PERMISSION_TEXT: Dict[str, str] = {
     'read_only': (
         'read_file, glob and grep may read or search the workspace; '
-        'write_file, edit_file and run_command are not permitted.'
+        'write_file, edit_file, apply_patch and run_command are not permitted.'
     ),
     'workspace_write': (
         'Read/search and workspace writes are permitted; run_command '
@@ -44,6 +44,7 @@ _BUILTIN_SPECS: Dict[str, Tuple[Tuple[str, ...], Tuple[ResourceBinding, ...]]] =
     'read_file': (('read',), (ResourceBinding('path', 'path', required=True),)),
     'write_file': (('write',), (ResourceBinding('path', 'path', required=True),)),
     'edit_file': (('write',), (ResourceBinding('path', 'path', required=True),)),
+    'apply_patch': (('write',), ()),
     'glob': (('read',), ()),
     'grep': (('read',), (ResourceBinding('path', 'path', default='.'),)),
     'run_command': (('exec',), ()),
@@ -62,7 +63,15 @@ class CodingProfile:
     def _permission_label(self, services: RuntimeServices) -> str:
         if services.permission_policy is not None:
             return 'custom'
-        return (services.permission or 'workspace_write').strip().lower()
+        if services.permission is not None:
+            return services.permission.strip().lower()
+        workspace = services.workspace
+        label = getattr(workspace, 'permission', None)
+        if label in PRESETS:
+            return str(label)
+        if getattr(workspace, 'permission_policy', None) is not None:
+            return 'custom'
+        return 'workspace_write'
 
     def _permission_pin(
         self,
@@ -109,6 +118,12 @@ class CodingProfile:
         all_tools, all_specs = self._tools(services)
         if services.permission_policy is not None:
             policy = services.permission_policy.with_tool_specs(all_specs)
+        elif (
+            services.permission is None
+            and label == 'custom'
+            and getattr(services.workspace, 'permission_policy', None) is not None
+        ):
+            policy = services.workspace.permission_policy.with_tool_specs(all_specs)
         else:
             try:
                 policy = preset_policy(

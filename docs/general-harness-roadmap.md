@@ -112,6 +112,13 @@ Hosts: Python API / CLI / HTTP / Worker
 ### 3.3 模块布局（建议）
 
 ```text
+orchify/
+    workspace.py        # 文件边界、读写锁、原子文件操作与可选权限策略
+    permissions.py      # 通用权限引擎：PermissionPolicy / Rule / presets
+    patch.py            # 多文件补丁解析与应用
+    plugins/
+        files.py        # 官方文件工具插件：read/write/edit/apply_patch/glob/grep
+
 orchify/harness/
     profile.py          # Profile, ProfileBundle, RuntimeServices
     task.py             # TaskSpec, VerificationResult, pressure
@@ -120,15 +127,17 @@ orchify/harness/
     toolspec.py         # ToolSpec, ToolPack, ResourceBinding
     session.py          # 通用 Session 生命周期
     team.py             # 通用 Team runtime
-    workspace.py        # 文件 adapter / artifact backend（可复用）
+    workspace.py        # 兼容垫片：从 orchify.workspace re-export
+    patch.py            # 兼容垫片：从 orchify.patch re-export
     shell.py            # 命令 adapter（coding 默认使用）
-    permissions.py      # 通用权限引擎 + 兼容的 coding 预设
+    permissions.py      # 兼容垫片：从 orchify.permissions re-export
+    tools.py            # 兼容 build_tools：run_command + 插件文件工具
     profiles/
         coding.py       # 当前 v1 行为迁入这里
         research.py     # 新 profile
 ```
 
-现有 `workspace.py`、`shell.py`、`tools.py`、`prompt.py` 中的具体 coding 组合，在 P0 中迁入或由 `profiles/coding.py` 组合；原有 `Session`、`Team`、`preset_policy` 等 import 路径保留兼容包装。
+`workspace.py` 已提升到核心层 `orchify/workspace.py`（可通过 `from orchify import Workspace` 或 `from orchify.workspace import Workspace` 使用），`harness/workspace.py` 只保留直接从模块路径导入的兼容垫片；`harness` 包顶层不再导出 `Workspace`。文件编辑工具已迁入官方插件 `orchify/plugins/files.py`，`workspace.py` 可选 `permission` / `permission_policy` 选项并在文件操作边界执行拒绝决策。`shell.py`、`prompt.py` 中的具体 coding 组合，在 P0 中迁入或由 `profiles/coding.py` 组合；原有 `Session`、`Team`、`preset_policy` 等 import 路径保留兼容包装。
 
 **明确推迟**：现在不引入一个抽象的“万能 Environment”类。已有两个文件型 profile 共用 `Workspace`；未来遇到浏览器、数据库、实验设备等至少两个非文件环境时，再提取通用 Environment 协议，避免凭空抽象。
 

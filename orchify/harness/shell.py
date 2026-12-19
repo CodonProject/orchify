@@ -11,7 +11,7 @@ import locale
 import subprocess
 from typing import Iterable
 
-from orchify.harness.workspace import Workspace, WorkspaceError
+from orchify.workspace import Workspace, WorkspaceError
 from orchify.process import MINIMAL_ENV_KEYS, detach_kwargs, kill_tree, minimal_env
 
 

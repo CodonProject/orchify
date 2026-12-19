@@ -22,12 +22,12 @@ from orchify.harness import (
     VerificationRecord,
     VerificationResult,
     WorkerSpec,
-    Workspace,
     WorkspaceArtifactStore,
     calibrate_verifiers,
     merge_envelopes,
     schedule_verifications,
 )
+from orchify.workspace import Workspace
 from orchify.harness.profiles import CodingProfile
 from orchify.testing import FakeLLM, final, tool_call
 

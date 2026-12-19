@@ -18,7 +18,7 @@ import tempfile
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Sequence, Set
 
-from orchify.harness.workspace import Workspace
+from orchify.workspace import Workspace
 
 
 class IsolationError(RuntimeError):

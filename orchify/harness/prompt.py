@@ -11,7 +11,7 @@ from __future__ import annotations
 import os
 from typing import Sequence
 
-from orchify.harness.workspace import Workspace
+from orchify.workspace import Workspace
 
 
 PERMISSION_DESCRIPTIONS = {
@@ -74,7 +74,8 @@ def build_system_prompt(
         'How to work:',
         '- Read the relevant files before editing them. Use glob and grep to locate '
         'code instead of guessing.',
-        '- Prefer edit_file for small changes; write_file is for new files or full '
+        '- Prefer apply_patch for multi-file or multi-region changes; use edit_file '
+        'for one small exact replacement. write_file is for new files or full '
         'rewrites.',
         '- Keep changes focused on the user request. Do not add unrelated features '
         'or dependencies.',

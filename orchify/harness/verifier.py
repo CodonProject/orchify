@@ -7,7 +7,7 @@ from typing import Any, Callable, Iterable, Mapping, Optional, Protocol, Tuple
 
 from orchify.harness.artifacts import ArtifactRef, ArtifactStore
 from orchify.harness.task import TaskSpec
-from orchify.harness.workspace import Workspace
+from orchify.workspace import Workspace
 
 
 VERIFICATION_STATUSES = ('passed', 'failed', 'unknown', 'unverified')

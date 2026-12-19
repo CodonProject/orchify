@@ -39,7 +39,7 @@ from orchify.harness.eval import EvalRecord
 from orchify.harness.options import HarnessOptions
 from orchify.harness.orchestration import Orchestration
 from orchify.harness.effort import EffortPolicy, EffortRun, resolve_effort, validate_effort
-from orchify.harness.permissions import PermissionPolicy
+from orchify.permissions import PermissionPolicy
 from orchify.harness.profile import (
     Profile,
     ProfileBundle,
@@ -55,7 +55,7 @@ from orchify.harness.verifier import (
     VerificationResult,
     Verifier,
 )
-from orchify.harness.workspace import Workspace, WorkspaceError
+from orchify.workspace import Workspace, WorkspaceError
 
 
 logger = get_logger(__name__)
@@ -300,7 +300,7 @@ def _last_error_line(error: str) -> str:
 class Session:
     '''A durable harness session.
 
-    A session owns one :class:`~orchify.harness.workspace.Workspace`, one
+A session owns one :class:`~orchify.workspace.Workspace`, one
     profile, one :class:`Agent`, and its state directory.  It does not
     replace or duplicate the core run loop.  ``ask`` starts one Agent run, waits
     for it, and returns a :class:`SessionResult` with the terminal stop reason.
@@ -606,6 +606,12 @@ class Session:
         self._bundle = bundle
         self._policy = bundle.permissions
         self.permission = str(bundle.permission or 'custom')
+        bind_permission = getattr(ws, 'set_permission_policy', None)
+        if callable(bind_permission):
+            try:
+                bind_permission(bundle.permissions, permission=self.permission)
+            except WorkspaceError:
+                pass
         self._all_tools = dict(bundle.tools.tools)
         visible = [
             tool_name

@@ -17,9 +17,17 @@ import {
   toolNames,
   effortNames,
   labels,
+  modelLimits,
   workspaceOf,
   type Obj,
 } from "./core";
+import {
+  catalog,
+  catalogProviderPatch,
+  formatTokens,
+  lookupModel,
+  modelSummary,
+} from "./modelCatalog";
 export function Switch({ v, set, title, sub }: any) {
   return (
     <button
@@ -68,7 +76,17 @@ const bases: Obj = {
 export function Models({ db, c, p, patch, close, manage }: any) {
   const [item, set] = useState<Obj | null>(null),
     [q, search] = useState(""),
+    [catQ, setCatQ] = useState(""),
     [loading, busy] = useState(false);
+  const info = item ? lookupModel(item.model) : null;
+  const catalogRows = catalog
+    .filter((x) =>
+      (x.name + " " + x.series + " " + x.modelId + " " + x.owner + " " + x.efforts.join(" "))
+        .toLowerCase()
+        .includes(catQ.trim().toLowerCase()),
+    )
+    .sort((a, b) => b.released.localeCompare(a.released))
+    .slice(0, 24);
   function edit(f: Obj) {
     set((old) => ({ ...old, ...f }));
   }
@@ -191,6 +209,43 @@ export function Models({ db, c, p, patch, close, manage }: any) {
             placeholder="填写模型 ID"
           />
         </label>
+        {item.model.trim() &&
+          (info ? (
+            <div className="catalog">
+              <div className="bar">
+                <b>{info.name}</b>
+                <small>
+                  {info.owner}
+                  {info.released ? " · " + info.released : ""}
+                </small>
+                <span className="grow" />
+                <button
+                  onClick={() =>
+                    edit(catalogProviderPatch(info, item.protocol))
+                  }
+                >
+                  填入能力
+                </button>
+              </div>
+              <small>
+                {info.window
+                  ? "上下文 " + info.window.toLocaleString() + " tokens"
+                  : "上下文未知"}
+                {" · "}
+                {info.outputMax
+                  ? "最大输出 " + info.outputMax.toLocaleString() + " tokens"
+                  : "输出上限未知"}
+                {" · "}
+                {info.thinking
+                  ? "思考" +
+                    (info.efforts.length ? "：" + info.efforts.join(" / ") : "")
+                  : "无思考参数"}
+                {" · 输入：" + info.input.join(" / ")}
+              </small>
+            </div>
+          ) : (
+            <small>模型目录中没有匹配项，可手动设置能力。</small>
+          ))}
         <button
           disabled={loading || !item.base}
           onClick={async () => {
@@ -228,6 +283,34 @@ export function Models({ db, c, p, patch, close, manage }: any) {
             placeholder="逗号分隔，或保存后发现模型"
           />
         </label>
+        <details className="catalogBrowse">
+          <summary>浏览模型目录（{catalog.length} 个模型）</summary>
+          <input
+            value={catQ}
+            placeholder="搜索名称、型号、厂商"
+            onChange={(e) => setCatQ(e.target.value)}
+          />
+          {catalogRows.map((row, i) => (
+            <button
+              key={(row.modelId || row.name) + row.released + i}
+              className="option"
+              onClick={() =>
+                edit({
+                  model:
+                    row.modelId && row.modelId !== "N/A"
+                      ? row.modelId
+                      : row.name,
+                  ...catalogProviderPatch(row, item.protocol),
+                })
+              }
+            >
+              <div className="grow">
+                {row.name}
+                <small>{modelSummary(row)}</small>
+              </div>
+            </button>
+          ))}
+        </details>
         <label>
           思考能力
           <select
@@ -344,35 +427,41 @@ export function Models({ db, c, p, patch, close, manage }: any) {
           </div>
           {v.models
             .filter((x) => (x + v.name).toLowerCase().includes(q.toLowerCase()))
-            .map((m: string) => (
-              <button
-                key={m}
-                className="option"
-                onClick={() => {
-                  if (
-                    p?.id !== v.id &&
-                    db.runs.some((x) => x.sid === uiSession()) &&
-                    !confirm(
-                      "切换提供商后，后续请求会包含当前会话的文字历史。继续？",
+            .map((m: string) => {
+              const info = lookupModel(m);
+              return (
+                <button
+                  key={m}
+                  className="option"
+                  onClick={() => {
+                    if (
+                      p?.id !== v.id &&
+                      db.runs.some((x) => x.sid === uiSession()) &&
+                      !confirm(
+                        "切换提供商后，后续请求会包含当前会话的文字历史。继续？",
+                      )
                     )
-                  )
-                    return;
-                  patch(choose(c, v, m));
-                  close();
-                }}
-              >
-                <Cloud size={18} />
-                <div className="grow">
-                  {m}
-                  <small>
-                    {v.mode === "none" ? "文本" : "思考"}
-                    {v.vision ? " · 视觉" : ""}
-                    {v.tools ? " · 工具" : ""}
-                  </small>
-                </div>
-                {p?.id === v.id && m === c.model && <Check size={18} />}
-              </button>
-            ))}
+                      return;
+                    patch(choose(c, v, m));
+                    close();
+                  }}
+                >
+                  <Cloud size={18} />
+                  <div className="grow">
+                    {m}
+                    <small>
+                      {v.mode === "none" ? "文本" : "思考"}
+                      {v.vision ? " · 视觉" : ""}
+                      {v.tools ? " · 工具" : ""}
+                      {info?.window
+                        ? " · " + formatTokens(info.window) + " 上下文"
+                        : ""}
+                    </small>
+                  </div>
+                  {p?.id === v.id && m === c.model && <Check size={18} />}
+                </button>
+              );
+            })}
         </section>
       ))}
       <button
@@ -401,6 +490,9 @@ export function Models({ db, c, p, patch, close, manage }: any) {
 const uiSession = () => localStorage.getItem("sid");
 export function Harness({ c, patch, p, initial }: any) {
   const [tab, select] = useState(initial || "运行");
+  const info = lookupModel(c.model);
+  const limits = modelLimits(c.model);
+  const persistent = c.persistent === "harness" || c.mode === "research";
   return (
     <>
       <div className="seg">
@@ -520,29 +612,69 @@ export function Harness({ c, patch, p, initial }: any) {
         </>
       ) : (
         <>
-          <Switch
-            title="不限任务预算"
-            sub="解除请求、输出、费用和时间上限。工具调用始终不限额；接近窗口时由模型压缩旧消息，仍会产生费用。"
-            v={!!c.unlimited}
-            set={(unlimited: boolean) => patch({ unlimited })}
-          />
+          {persistent ? (
+            <p>
+              持续运行按模型目录上限执行：不设请求、输出总量、时间或费用配额；工具调用不限额，也不占用请求次数。
+            </p>
+          ) : (
+            <Switch
+              title="不限任务预算"
+              sub="解除请求、输出、费用和时间上限。工具调用始终不限额且不占用请求次数；上下文窗口与单次输出上限按模型目录应用。接近窗口时由模型压缩旧消息，仍会产生费用。"
+              v={!!c.unlimited}
+              set={(unlimited: boolean) => patch({ unlimited })}
+            />
+          )}
           <Fields
             data={c}
             set={patch}
-            fields={
-              c.unlimited
-                ? { cap: "单次输出 token", window: "上下文窗口" }
+            fields={{
+              ...(persistent || c.unlimited
+                ? {}
                 : {
                     requests: "请求次数",
                     tokens: "任务输出 token",
-                    cap: "单次输出 token",
-                    window: "上下文窗口",
+                  }),
+              ...(limits.cap ? {} : { cap: "单次输出 token" }),
+              ...(limits.window ? {} : { window: "上下文窗口" }),
+              ...(persistent || c.unlimited
+                ? {}
+                : {
                     minutes: "时间上限（分钟）",
                     money: "费用上限 · 0 不限制",
-                  }
-            }
+                  }),
+            }}
           />
-          <p>费用按提供商设置估算，用量在请求结束后结算，可能超过目标。</p>
+          {(limits.window || limits.cap) && (
+            <p>
+              模型目录上限：
+              {limits.window
+                ? "上下文 " + limits.window.toLocaleString()
+                : "上下文未知"}
+              {" · "}
+              {limits.cap
+                ? "单次输出 " + limits.cap.toLocaleString()
+                : "输出上限未知"}
+              （按所选模型自动应用）
+            </p>
+          )}
+          {info && !limits.window && !limits.cap && (
+            <p>
+              模型目录：
+              {info.window
+                ? "上下文 " + info.window.toLocaleString()
+                : "上下文未知"}
+              {" · "}
+              {info.outputMax
+                ? "最大输出 " + info.outputMax.toLocaleString()
+                : "输出上限未知"}
+              </p>
+            )}
+          {persistent && !limits.window && !limits.cap && (
+            <p>当前模型未匹配模型目录，上下文窗口与单次输出上限沿用以上数值。</p>
+          )}
+          {!persistent && (
+            <p>费用按提供商设置估算，用量在请求结束后结算，可能超过目标。</p>
+          )}
         </>
       )}
     </>
@@ -639,15 +771,20 @@ export function Tools({ db, c, patch, p, open, initial }: any) {
                   "manage_work",
                   "web_read",
                   "web_search",
+                  "wait_command",
+                  "command_status",
+                  "stop_command",
                 ].includes(n)
                   ? n === "ask_human"
                     ? " · 等待回答"
                     : " · 免审批"
                   : (c.persistent === "harness" && !c.respectApproval) ||
                       c.commandPolicy === "full" ||
-                      (n === "run_command" && c.commandPolicy === "all")
+                      ((n === "run_command" || n === "start_command") &&
+                        c.commandPolicy === "all")
                     ? " · 自动放行"
-                    : n === "run_command" && c.commandPolicy === "safe"
+                    : (n === "run_command" || n === "start_command") &&
+                        c.commandPolicy === "safe"
                       ? " · 只读白名单"
                       : " · 执行前确认")
               }

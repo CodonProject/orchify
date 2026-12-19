@@ -134,13 +134,15 @@ test("sessions, markdown, reload, branch and independent configs", async ({
   await page.getByLabel("发送", { exact: true }).click();
   await expect(page.locator(".assistant")).toContainText("已完成");
   await expect(page.locator(".prose strong").first()).toHaveText("模拟回复");
+  await page.locator(".assistant .trace > summary").first().click();
   const thinking = page.locator(".thinking");
   await expect(thinking).toBeVisible();
-  await expect(thinking.locator("summary")).toContainText("思考过程");
+  await expect(thinking.locator("summary")).toContainText("深度思考");
   await thinking.locator("summary").click();
   await expect(thinking.locator("pre")).toContainText("先理解问题");
   await page.reload();
   await expect(page.locator(".user")).toContainText(title);
+  await page.locator(".assistant .trace > summary").first().click();
   await expect(page.locator(".thinking")).toBeVisible();
   await page.getByTitle("创建分支").click();
   await expect(page.locator("header")).toContainText("分支");
@@ -212,11 +214,10 @@ test("workspaces, run details and inspector", async ({ page }) => {
   await input.fill("检查详情 " + Date.now());
   await page.getByLabel("发送", { exact: true }).click();
   await expect(page.locator(".assistant")).toContainText("已完成");
-  await expect(page.locator(".assistant .bar").first()).toContainText(wsName);
-  const record = page.locator("details").filter({ hasText: "执行记录" });
-  await expect(record.locator("summary").first()).toContainText("条记录");
-  await record.locator("summary").first().click();
-  await expect(record.locator(".events summary").first()).toContainText(
+  const trace = page.locator(".assistant .trace").first();
+  await trace.locator("summary").first().click();
+  await trace.locator(".traceRaw > summary").click();
+  await expect(trace.locator(".traceRaw .events summary").first()).toContainText(
     "条消息",
   );
   await page.getByTitle("运行检查器").click();
@@ -383,4 +384,40 @@ test("settings pages keep the conversation draft", async ({ page }) => {
   await expect(page.getByLabel("消息", { exact: true })).toHaveValue(
     "未发送的草稿",
   );
+});
+
+test("deep research mode preset", async ({ page }) => {
+  await page.getByTitle("深度研究模式").click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog).toContainText("深度研究模式基于 Harness 持续调度");
+  await dialog.getByRole("button", { name: "启用深度研究" }).click();
+  await expect(page.locator(".model b")).toHaveText("深度研究");
+  await expect(page.getByTitle("工具审批")).toHaveText("持续运行自动放行");
+  await expect(page.getByTitle("深度研究模式")).toContainText("深度研究 · 开启");
+  await page.getByTitle("深度研究模式").click();
+  await expect(dialog).toContainText("当前已启用");
+  await dialog.getByRole("button", { name: "关闭深度研究" }).click();
+  await expect(page.locator(".model b")).not.toHaveText("深度研究");
+});
+
+test("model catalog metadata and capability fill", async ({ page }) => {
+  await page.locator(".sidebar .bottom").click();
+  const dialog = page.getByRole("dialog");
+  await dialog
+    .locator("section")
+    .filter({ hasText: "测试模型" })
+    .first()
+    .getByLabel("编辑连接")
+    .click();
+  await dialog.getByLabel("默认模型", { exact: true }).fill("gpt-4o");
+  await expect(dialog.locator(".catalog")).toContainText("OpenAI");
+  await expect(dialog.locator(".catalog")).toContainText("128,000 tokens");
+  await dialog.getByRole("button", { name: "填入能力" }).click();
+  await expect(dialog.getByLabel("思考能力")).toHaveValue("none");
+  await expect(
+    dialog.getByRole("switch", { name: /图片理解/ }),
+  ).toHaveAttribute("aria-checked", "true");
+  await dialog.locator(".catalogBrowse summary").click();
+  await dialog.locator(".catalogBrowse input").fill("deepseek-chat");
+  await expect(dialog.locator(".catalogBrowse")).toContainText("DeepSeek");
 });

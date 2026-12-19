@@ -14,9 +14,9 @@ from orchify.harness import (
     Team,
     TeamError,
     VerificationResult,
-    Workspace,
     WorkspaceArtifactStore,
 )
+from orchify.workspace import Workspace
 from orchify.harness.isolation import (
     MergeConflict,
     copy_isolated_workspace,

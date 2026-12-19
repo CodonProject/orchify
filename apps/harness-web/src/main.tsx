@@ -41,10 +41,12 @@ import {
   BrainCircuit,
   Mic,
   MicOff,
-  Activity,
   LoaderCircle,
   Cpu,
   FolderOpen,
+  Telescope,
+  SquareTerminal,
+  ListTree,
 } from "lucide-react";
 import { lazy, Suspense } from "react";
 const Rendered = lazy(() => import("./Rendered"));
@@ -65,11 +67,19 @@ import {
   busy,
   key,
   conflicts,
+  formatDuration,
+  replyRounds,
+  researchPatch,
+  traceSteps,
+  withModelLimits,
   workspaceOf,
   type Obj,
 } from "./core";
 import { Models, Tools, Harness, Agents, Workspaces } from "./Settings";
 import { Persistent, ReasonCard } from "./Reason";
+import { Research } from "./Research";
+import { ProgressView } from "./Progress";
+import { lookupModel, modelSummary } from "./modelCatalog";
 
 const client = new QueryClient({
   defaultOptions: { queries: { retry: 1, refetchOnWindowFocus: false } },
@@ -217,7 +227,7 @@ function eventDetail(e: Obj) {
 }
 function Thinking({ text, live }: { text: string; live: boolean }) {
   const [manual, setManual] = useState<boolean | null>(null);
-  const open = manual === null ? live : manual;
+  const open = manual === null ? false : manual;
   return (
     <details
       className={"thinking" + (live ? " live" : "")}
@@ -228,19 +238,22 @@ function Thinking({ text, live }: { text: string; live: boolean }) {
       }}
     >
       <summary>
-        <BrainCircuit size={14} />
-        <span>{live ? "正在思考" : "思考过程"}</span>
-        <small>{text.length.toLocaleString()} 字</small>
+        {live ? (
+          <LoaderCircle className="spin" size={14} />
+        ) : (
+          <BrainCircuit size={14} />
+        )}
+        <span>深度思考</span>
         <ChevronRight size={14} />
       </summary>
       <pre>{text}</pre>
     </details>
   );
 }
-function Events({ r, db }: any) {
+function Events({ r, db, events = r.events }: any) {
   return (
     <div className="events">
-      {r.events.map((e) => (
+      {(events || []).map((e: Obj) => (
         <details key={e.id}>
           <summary>
             <span>
@@ -387,7 +400,11 @@ function Inspector({ db, r, close, open }: any) {
             <Actions r={r} />
             <p>
               {effortNames[r.config.effort] || r.config.effort} ·{" "}
-              {r.config.persistent === "off" ? "单次任务" : "Harness 持续任务"}
+              {r.config.mode === "research"
+                ? "深度研究任务"
+                : r.config.persistent === "off"
+                  ? "单次任务"
+                  : "Harness 持续任务"}
             </p>
             <div className="metrics">
               {[
@@ -542,6 +559,8 @@ function Inspector({ db, r, close, open }: any) {
 const titles: Obj = {
   models: "模型与连接",
   persistent: "持续运行",
+  research: "深度研究",
+  progress: "任务进度",
   tools: "工具中心",
   skills: "技能",
   mcp: "MCP 服务",
@@ -565,6 +584,11 @@ const starters = [
   ["编写代码", "请帮我实现以下功能，并补充测试：", Code2],
   ["调研主题", "请调研以下主题，比较不同观点并附上来源：", Globe],
   ["制定计划", "请为下面的目标制定一份可执行的分步计划：", ChartNoAxesCombined],
+  [
+    "深度研究",
+    "请深度研究以下主题，联网检索多个来源，交叉验证并撰写带引用的报告：",
+    Telescope,
+  ],
 ] as const;
 function App() {
   const { data: db, error } = useQuery<Obj>({
@@ -645,16 +669,17 @@ function App() {
   const v = { ...session, ...local };
   const env = db?.providers.find((x) => x.id === "env");
   const first = db?.providers[0];
-  const base: Obj =
+  const rawBase: Obj =
     v.config ||
     (env
       ? { ...defaults, provider: "env", model: env.model, thinking: "disabled" }
       : first
         ? choose(defaults, first)
         : defaults);
+  const base: Obj = v.config ? v.config : withModelLimits(rawBase);
   const p =
     db?.providers.find((x) => x.id === base.provider) || db?.providers[0];
-  const c: Obj =
+  const withAgentTools: Obj =
     base.agentToolsVersion || !p?.tools
       ? base
       : {
@@ -667,6 +692,35 @@ function App() {
             ]),
           ],
         };
+  const withResearchCmds: Obj =
+    withAgentTools.mode === "research" &&
+    !withAgentTools.commandToolsVersion &&
+    p?.tools
+      ? {
+          ...withAgentTools,
+          commandToolsVersion: 1,
+          tools: [
+            ...new Set([
+              ...withAgentTools.tools,
+              "run_command",
+              "start_command",
+              "wait_command",
+              "command_status",
+              "stop_command",
+            ]),
+          ],
+        }
+      : withAgentTools;
+  const c: Obj =
+    withResearchCmds.mode === "research" &&
+    !withResearchCmds.patchToolsVersion &&
+    p?.tools
+      ? {
+          ...withResearchCmds,
+          patchToolsVersion: 1,
+          tools: [...new Set([...withResearchCmds.tools, "apply_patch"])],
+        }
+      : withResearchCmds;
   const ws = workspaceOf(db, c);
   const draft = v.draft || "",
     attachments: string[] = v.attachments || [];
@@ -715,7 +769,18 @@ function App() {
     }
   }
   function patch(patch: Obj) {
-    change({ config: { ...c, ...patch } });
+    let config = { ...c, ...patch };
+    if (patch.persistent === "off") config.mode = "chat";
+    if (config.mode === "research") config.persistent = "harness";
+    else if (patch.mode === "chat" && c.mode === "research")
+      config.persistent = "off";
+    if (config.persistent === "off") config.mode = "chat";
+    if (config.persistent === "harness") {
+      config.unlimited = true;
+      config.interval = 0;
+      config = withModelLimits(config);
+    }
+    change({ config });
   }
   function switchTo(id: string) {
     if (sid && drafts[sid]?.draft !== undefined) {
@@ -738,6 +803,7 @@ function App() {
         config: {
           ...c,
           persistent: "off",
+          mode: "chat",
           commandPolicy: "ask",
           unlimited: false,
         },
@@ -839,6 +905,9 @@ function App() {
   }
   async function send() {
     if (sending || live || (!draft.trim() && !attachments.length)) return;
+    const payload = withModelLimits(
+      c.persistent === "harness" ? { ...c, unlimited: true } : c,
+    );
     if (!p) {
       open("models");
       return;
@@ -858,7 +927,7 @@ function App() {
       notice("当前模型不支持所选附件，请切换模型或移除附件");
       return;
     }
-    if (c.cap >= c.window) {
+    if (payload.cap >= payload.window) {
       notice("单次输出需小于上下文窗口，请调整预算");
       open("budget");
       return;
@@ -897,11 +966,12 @@ function App() {
     try {
       const id = session
         ? sid
-        : (await api("config/sessions", { title: "新对话", config: c })).id;
+        : (await api("config/sessions", { title: "新对话", config: payload }))
+            .id;
       const r = await api("run", {
         sid: id,
         text: draft.trim() || "请分析所附文件。",
-        config: c,
+        config: payload,
         key: key(),
         files: attachments,
       });
@@ -909,8 +979,8 @@ function App() {
       focus(r.id);
       D((old) => ({
         ...old,
-        [sid]: { config: c, draft: "", attachments: [] },
-        [id]: { config: c, draft: "", attachments: [] },
+        [sid]: { config: payload, draft: "", attachments: [] },
+        [id]: { config: payload, draft: "", attachments: [] },
       }));
       S(id);
       localStorage.setItem("sid", id);
@@ -1008,17 +1078,19 @@ function App() {
   };
   const mode = !p
     ? "未配置"
-    : c.persistent !== "off"
-      ? "持续运行"
-      : p.mode === "levels"
-        ? labels[c.level] || c.level
-        : p.mode !== "none"
-          ? c.thinking === "disabled"
-            ? "快速"
-            : c.thinking === "enabled"
-              ? "思考"
-              : "自动"
-          : "";
+    : c.mode === "research"
+      ? "深度研究"
+      : c.persistent !== "off"
+        ? "持续运行"
+        : p.mode === "levels"
+          ? labels[c.level] || c.level
+          : p.mode !== "none"
+            ? c.thinking === "disabled"
+              ? "快速"
+              : c.thinking === "enabled"
+                ? "思考"
+                : "自动"
+            : "";
   return (
     <div
       className={"app " + (left ? "hasLeft " : "") + (right ? "hasRight" : "")}
@@ -1071,6 +1143,10 @@ function App() {
           <button onClick={() => open("workspaces")}>
             <FolderOpen />
             工作区
+          </button>
+          <button onClick={() => open("progress")}>
+            <ListTree />
+            任务进度
           </button>
           <button onClick={() => open("harness")}>
             <SlidersHorizontal />
@@ -1193,6 +1269,9 @@ function App() {
               R(true);
             }}
           />
+          <button title="任务进度" onClick={() => open("progress")}>
+            <ListTree />
+          </button>
           <button title="切换主题" onClick={() => theme(!light)}>
             {light ? <Moon /> : <Sun />}
           </button>
@@ -1248,181 +1327,208 @@ function App() {
                 )}
               </div>
             ) : (
-              runs.map((r) => (
-                <article key={r.id}>
-                  <div className="user">
-                    <Files db={db} ids={r.files} />
-                    {r.text}
-                  </div>
-                  <div className="assistant">
-                    <div className="bar">
-                      <Brand />
-                      <b>{r.config.model}</b>
-                      <small>
-                        Harness ·{" "}
-                        {effortNames[r.config.effort] || r.config.effort} ·{" "}
-                        {workspaceOf(db, r.config).name}
-                      </small>
+              runs.map((r) => {
+                const rounds = replyRounds(r);
+                return (
+                  <article key={r.id}>
+                    <div className="user">
+                      <Files db={db} ids={r.files} />
+                      {r.text}
                     </div>
-                    <button
-                      className={"step" + (busy(r) ? " live" : "")}
-                      title="查看运行详情和用量"
-                      onClick={() => {
-                        focus(r.id);
-                        R(true);
-                      }}
-                    >
-                      {busy(r) ? (
-                        <LoaderCircle className="spin" />
-                      ) : (
-                        <Activity />
-                      )}
-                      {activityLabel(r)} · {r.usage.requests} 次请求{" "}
-                      {r.usage.output > 0
-                        ? " · " + r.usage.output + " 输出 token"
-                        : ""}
-                      <ChevronRight />
-                    </button>
-                    {r.events.some((e) =>
-                      ["tool", "diff", "summary", "request"].includes(e.type),
-                    ) && (
-                      <details>
-                        <summary className="logSummary">
-                          执行记录 ·{" "}
-                          {r.events.filter((e) => e.type === "tool").length}{" "}
-                          次工具调用 · {r.events.length} 条记录
-                        </summary>
-                        <Events r={r} db={db} />
-                      </details>
-                    )}
-                    {!!r.work?.length && (
-                      <details
-                        className="worklist"
-                        open={
-                          busy(r) ||
-                          r.work.some((x: any) => x.state !== "complete")
-                        }
-                      >
-                        <summary>
-                          <span className="workMeter" aria-hidden="true">
-                            <i
-                              style={{
-                                width:
-                                  (100 *
-                                    r.work.filter((x) => x.state === "complete")
-                                      .length) /
-                                    r.work.length +
-                                  "%",
-                              }}
-                            />
-                          </span>
-                          任务进度　
-                          {
-                            r.work.filter((x) => x.state === "complete").length
-                          }{" "}
-                          / {r.work.length}
-                        </summary>
-                        {r.work.map((x) => (
-                          <div
-                            key={x.id}
-                            className={x.state}
-                            style={{
-                              marginLeft: x.parent
-                                ? x.kind === "step"
-                                  ? 28
-                                  : 14
-                                : 0,
-                            }}
-                          >
-                            <b>
-                              {
-                                (
-                                  {
-                                    complete: "✓",
-                                    block: "!",
-                                    start: "◉",
-                                    pending: "○",
-                                  } as Obj
-                                )[x.state]
-                              }
-                            </b>
-                            <span>
-                              <small>
-                                {
-                                  (
-                                    {
-                                      goal: "目标",
-                                      task: "任务",
-                                      step: "步骤",
-                                    } as Obj
-                                  )[x.kind]
-                                }
-                              </small>{" "}
-                              {x.title}
-                              {x.evidence && <small>{x.evidence}</small>}
-                            </span>
+                    {rounds.map((round, i) => {
+                      const last = i === rounds.length - 1;
+                      const roundEvents = round.events || [];
+                      const steps = traceSteps(roundEvents);
+                      const hasTrace = steps.length > 0 || !!round.thinking;
+                      const end =
+                        round.endedAt ||
+                        (round.live ? Date.now() : r.updated || Date.now());
+                      const elapsed = formatDuration(
+                        Math.max(
+                          0,
+                          end - (round.startedAt || r.created || end),
+                        ),
+                      );
+                      const stateLabel = round.live
+                        ? activityLabel(r)
+                        : last && !busy(r)
+                          ? statuses[r.state] || r.state
+                          : "已完成";
+                      return (
+                        <div
+                          className={
+                            "assistant" + (round.live ? " liveRound" : "")
+                          }
+                          key={round.key}
+                        >
+                          <div className="speaker">
+                            <Brand />
+                            <div className="speakerText">
+                              <b>{r.config.model}</b>
+                              <button
+                                className="speakerStatus"
+                                title="查看运行详情和用量"
+                                onClick={() => {
+                                  focus(r.id);
+                                  R(true);
+                                }}
+                              >
+                                {round.live && (
+                                  <LoaderCircle className="spin" size={12} />
+                                )}
+                                {stateLabel}
+                                {elapsed ? " · " + elapsed : ""}
+                                {rounds.length > 1
+                                  ? " · 第 " + (i + 1) + " 轮"
+                                  : ""}
+                                <ChevronDown size={13} />
+                              </button>
+                            </div>
                           </div>
-                        ))}
-                      </details>
-                    )}
-                    {r.events
-                      .filter((e) => e.type === "child")
-                      .map((e) => (
-                        <button
-                          className="step"
-                          key={e.id}
-                          onClick={() => {
-                            focus(e.child);
-                            R(true);
-                          }}
-                        >
-                          ↳ {e.text} ·{" "}
-                          {statuses[
-                            db.runs.find((x) => x.id === e.child)?.state
-                          ] || "子智能体"}{" "}
-                          <ChevronRight />
-                        </button>
-                      ))}
-                    {r.thinking && (
-                      <Thinking
-                        text={r.thinking}
-                        live={busy(r) && !r.partial}
-                      />
-                    )}
-                    <Rich text={r.answer || r.partial || r.checkpoint || ""} />
-                    {r.events.some((e) => e.file) && (
-                      <Files
-                        db={db}
-                        ids={r.events.filter((e) => e.file).map((e) => e.file)}
-                      />
-                    )}
-                    {r.error && <p className="error">{r.error}</p>}
-                    {!busy(r) && (
-                      <div className="bar actions">
-                        <button title="复制" onClick={() => copy(r.answer)}>
-                          <Copy />
-                        </button>
-                        <button
-                          title="重新编辑"
-                          onClick={() => {
-                            change({ draft: r.text, attachments: r.files });
-                            box.current?.focus();
-                          }}
-                        >
-                          <RotateCcw />
-                        </button>
-                        <button
-                          title="创建分支"
-                          onClick={() => mutate(session!, "fork")}
-                        >
-                          <GitBranch />
-                        </button>
-                        <Actions r={r} />
-                      </div>
-                    )}
-                  </div>
-                </article>
-              ))
+                          {hasTrace && (
+                            <details className="trace" open={!!round.live}>
+                              <summary className="traceSummary">
+                                <SquareTerminal size={14} />
+                                <span>运行过程</span>
+                                {steps.length > 0 && (
+                                  <small>{steps.length} 步</small>
+                                )}
+                                <ChevronRight size={14} />
+                              </summary>
+                              <div className="traceBody">
+                                {round.thinking && (
+                                  <Thinking
+                                    text={round.thinking}
+                                    live={!!round.live && !round.text}
+                                  />
+                                )}
+                                {steps.map((step) => (
+                                  <details
+                                    className={
+                                      "traceStep" +
+                                      (step.error ? " error" : "")
+                                    }
+                                    key={step.key}
+                                  >
+                                    <summary>
+                                      {step.running ? (
+                                        <LoaderCircle
+                                          className="spin"
+                                          size={14}
+                                        />
+                                      ) : (
+                                        <SquareTerminal size={14} />
+                                      )}
+                                      <span>{step.title}</span>
+                                      <ChevronRight size={13} />
+                                    </summary>
+                                    {(step.input ||
+                                      step.diff ||
+                                      step.output) && (
+                                      <div className="traceDetail">
+                                        {step.input && <pre>{step.input}</pre>}
+                                        {step.diff && (
+                                          <pre className="traceDiff">
+                                            {step.diff}
+                                          </pre>
+                                        )}
+                                        {step.output && (
+                                          <pre className="traceOutput">
+                                            {step.output}
+                                          </pre>
+                                        )}
+                                      </div>
+                                    )}
+                                  </details>
+                                ))}
+                                {roundEvents.length > 0 && (
+                                  <details className="traceRaw">
+                                    <summary>
+                                      原始记录 · {roundEvents.length} 条
+                                    </summary>
+                                    <Events
+                                      r={r}
+                                      db={db}
+                                      events={roundEvents}
+                                    />
+                                  </details>
+                                )}
+                              </div>
+                            </details>
+                          )}
+                          {last &&
+                            r.events
+                              .filter((e) => e.type === "child")
+                              .map((e) => (
+                                <button
+                                  className="step"
+                                  key={e.id}
+                                  onClick={() => {
+                                    focus(e.child);
+                                    R(true);
+                                  }}
+                                >
+                                  ↳ {e.text} ·{" "}
+                                  {statuses[
+                                    db.runs.find((x) => x.id === e.child)?.state
+                                  ] || "子智能体"}{" "}
+                                  <ChevronRight />
+                                </button>
+                              ))}
+                          {round.text ? (
+                            <Rich text={round.text} />
+                          ) : round.live && !hasTrace ? (
+                            <div className="liveReply">
+                              <LoaderCircle className="spin" />
+                              {activityLabel(r)}
+                            </div>
+                          ) : null}
+                          {roundEvents.some((e: Obj) => e.file) && (
+                            <Files
+                              db={db}
+                              ids={roundEvents
+                                .filter((e: Obj) => e.file)
+                                .map((e: Obj) => e.file)}
+                            />
+                          )}
+                          {last && r.error && (
+                            <p className="error">{r.error}</p>
+                          )}
+                          {last && !busy(r) && (
+                            <div className="bar actions">
+                              <button
+                                title="复制"
+                                onClick={() => copy(round.text || r.answer)}
+                              >
+                                <Copy />
+                              </button>
+                              <button
+                                title="重新编辑"
+                                onClick={() => {
+                                  change({
+                                    draft: r.text,
+                                    attachments: r.files,
+                                  });
+                                  box.current?.focus();
+                                }}
+                              >
+                                <RotateCcw />
+                              </button>
+                              <button
+                                title="创建分支"
+                                onClick={() => mutate(session!, "fork")}
+                              >
+                                <GitBranch />
+                              </button>
+                              <Actions r={r} />
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </article>
+                );
+              })
             )}
           </div>
         </div>
@@ -1556,6 +1662,16 @@ function App() {
                     </div>
                   )}
                 </div>
+                <button
+                  className={"research" + (c.mode === "research" ? " on" : "")}
+                  title="深度研究模式"
+                  onClick={() => open("research")}
+                >
+                  <Telescope />
+                  <span>
+                    {c.mode === "research" ? "深度研究 · 开启" : "深度研究"}
+                  </span>
+                </button>
                 <button title="工具中心" onClick={() => open("tools")}>
                   <SlidersHorizontal />
                   <span>
@@ -1580,7 +1696,9 @@ function App() {
                         <span>{c.model}</span>
                         <b
                           className={
-                            mode === "持续运行" || mode === "Ultra"
+                            mode === "持续运行" ||
+                            mode === "深度研究" ||
+                            mode === "Ultra"
                               ? "purple"
                               : ""
                           }
@@ -1611,26 +1729,34 @@ function App() {
                           {db.providers.map((v) => (
                             <div key={v.id}>
                               <small>{v.name}</small>
-                              {v.models.map((m: string) => (
-                                <button
-                                  key={m}
-                                  onClick={() => {
-                                    if (
-                                      v.id !== p.id &&
-                                      runs.length &&
-                                      !confirm(
-                                        "后续请求会向新提供商发送当前会话文字历史。继续？",
+                              {v.models.map((m: string) => {
+                                const info = lookupModel(m);
+                                return (
+                                  <button
+                                    key={m}
+                                    onClick={() => {
+                                      if (
+                                        v.id !== p.id &&
+                                        runs.length &&
+                                        !confirm(
+                                          "后续请求会向新提供商发送当前会话文字历史。继续？",
+                                        )
                                       )
-                                    )
-                                      return;
-                                    patch(choose(c, v, m));
-                                    P("reason");
-                                  }}
-                                >
-                                  <span>{m}</span>
-                                  {v.id === p.id && m === c.model && "✓"}
-                                </button>
-                              ))}
+                                        return;
+                                      patch(choose(c, v, m));
+                                      P("reason");
+                                    }}
+                                  >
+                                    <div>
+                                      <span>{m}</span>
+                                      {info && (
+                                        <small>{modelSummary(info)}</small>
+                                      )}
+                                    </div>
+                                    {v.id === p.id && m === c.model && "✓"}
+                                  </button>
+                                );
+                              })}
                             </div>
                           ))}
                           <button onClick={() => open("models")}>
@@ -1685,6 +1811,7 @@ function App() {
                   <button
                     key={label}
                     onClick={() => {
+                      if (label === "深度研究") patch(researchPatch(c));
                       change({
                         draft: draft.trim()
                           ? draft.trimEnd() + "\n" + text
@@ -1704,6 +1831,7 @@ function App() {
                             "实现功能并测试",
                             "比较观点与来源",
                             "拆分目标与步骤",
+                            "持续检索、交叉验证并交付报告",
                           ][i]
                         }
                       </small>
@@ -1742,7 +1870,11 @@ function App() {
           <Dialog.Overlay className="veil" />
           <Dialog.Content
             aria-describedby={undefined}
-            className={"dialog" + (page ? " settingsPage" : "")}
+            className={
+              "dialog" +
+              (page ? " settingsPage" : "") +
+              (modal === "progress" ? " progressDialog" : "")
+            }
           >
             {page && (
               <nav aria-label="设置导航">
@@ -1820,6 +1952,8 @@ function App() {
               {modal === "agents" && <Agents {...shared} />}
               {modal === "workspaces" && <Workspaces {...shared} />}
               {modal === "persistent" && <Persistent {...shared} />}
+              {modal === "research" && <Research {...shared} />}
+              {modal === "progress" && <ProgressView runs={runs} />}
               {modal === "search" && (
                 <>
                   <input

@@ -22,7 +22,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Protocol, Union
 
-from orchify.harness.workspace import Workspace, WorkspaceError
+from orchify.workspace import Workspace, WorkspaceError
 
 
 _KIND_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_-]*$')

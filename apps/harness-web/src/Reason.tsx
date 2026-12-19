@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef } from "react";
 import { RotateCcw, ChevronRight, X } from "lucide-react";
-import { effortNames, labels, type Obj } from "./core";
+import { effortNames, labels, modelLimits } from "./core";
 import { Slider } from "./Slider";
 export function ReasonCard({ p, c, patch, open, dismiss }: any) {
   const [position, move] = useState<number | null>(null);
@@ -22,6 +22,7 @@ export function ReasonCard({ p, c, patch, open, dismiss }: any) {
   const idx = Math.max(0, levels.indexOf(current)),
     pct = (idx / Math.max(1, levels.length - 1)) * 100;
   const persistent = c.persistent !== "off";
+  const research = c.mode === "research";
   const top = idx === levels.length - 1;
   const thinkTop = thoughts.length > 1 && ti === thoughts.length - 1;
   const displayPct = persistent || hold ? 100 : (position ?? pct);
@@ -92,11 +93,22 @@ export function ReasonCard({ p, c, patch, open, dismiss }: any) {
         </button>
         <div>
           <strong>
-            {persistent || hold ? "持续运行" : "Harness · " + title}
+            {research
+              ? "深度研究"
+              : persistent || hold
+                ? "持续运行"
+                : "Harness · " + title}
           </strong>
           {persistent || hold ? (
-            <button className="caption" onClick={() => open("persistent")}>
-              {hold ? "继续按住即可启用" : "Harness" + " · 使用额度消耗更快"}
+            <button
+              className="caption"
+              onClick={() => open(research ? "research" : "persistent")}
+            >
+              {hold
+                ? "继续按住即可启用"
+                : research
+                  ? "Harness · 检索并撰写带引用的报告"
+                  : "Harness" + " · 使用额度消耗更快"}
             </button>
           ) : (
             <button className="caption" onClick={() => open("models")}>
@@ -130,7 +142,7 @@ export function ReasonCard({ p, c, patch, open, dismiss }: any) {
       <div className="trackrow harness">
         <Slider
           label="Harness 强度"
-          valueText={persistent ? "持续运行" : title}
+          valueText={research ? "深度研究" : persistent ? "持续运行" : title}
           count={levels.length}
           index={idx}
           ratio={displayPct / 100}
@@ -169,7 +181,13 @@ export function ReasonCard({ p, c, patch, open, dismiss }: any) {
         />
         <button
           className="infty"
-          aria-label={persistent ? "关闭持续运行" : "开启持续运行"}
+          aria-label={
+            research
+              ? "关闭深度研究"
+              : persistent
+                ? "关闭持续运行"
+                : "开启持续运行"
+          }
           title="拖动滑块至最右并保持，或点击设置"
           onClick={() =>
             persistent ? patch({ persistent: "off" }) : open("persistent")
@@ -243,66 +261,31 @@ export function ReasonCard({ p, c, patch, open, dismiss }: any) {
   );
 }
 export function Persistent({ p, c, patch, close }: any) {
-  const [v, set] = useState<Obj>({
-    ...c,
-    persistent: "harness",
-  });
+  const limits = modelLimits(c.model);
   return (
     <>
       <p>让任务在后台继续，关闭页面后仍可回来检查。使用额度消耗更快。</p>
       <b>Harness 调度 · 主动探索、验证与交付，完成或遇到阻塞时停止</b>
       <p>
-        {v.respectApproval
+        {c.respectApproval
           ? "持续运行遵循所选工具审批策略。"
           : "持续运行会自动执行已启用工具。可通过输入框旁的审批菜单改为逐次确认。"}
       </p>
-      {v.persistent === "harness" && (
-        <>
-          <label>
-            验收标记（可选）
-            <input
-              value={v.accept || ""}
-              onChange={(e) => set({ ...v, accept: e.target.value })}
-              placeholder="例如 TESTS_PASSED"
-            />
-          </label>
-          <label>
-            轮次间隔（秒）
-            <input
-              type="number"
-              min={1}
-              value={v.interval}
-              onChange={(e) => set({ ...v, interval: +e.target.value })}
-            />
-          </label>
-        </>
-      )}
-      {!c.unlimited && (
-        <label>
-          本地运行时限（分钟）
-          <input
-            type="number"
-            min={1}
-            max={1440}
-            value={v.minutes}
-            onChange={(e) => set({ ...v, minutes: +e.target.value })}
-          />
-        </label>
+      {(limits.window || limits.cap) && (
+        <p>
+          模型上限：
+          {limits.window ? "上下文 " + limits.window.toLocaleString() : ""}
+          {limits.window && limits.cap ? " · " : ""}
+          {limits.cap ? "单次输出 " + limits.cap.toLocaleString() : ""}。
+        </p>
       )}
       <p>
-        {c.unlimited ? (
-          "任务预算不限，按需压缩上下文。"
-        ) : (
-          <>
-            最多 {c.requests} 次请求 · {c.tokens.toLocaleString()} 输出 token。
-          </>
-        )}
-        本地服务需保持运行。
+        不设请求、输出总量、时间或费用配额；工具调用不限额，也不占用请求次数。本地服务需保持运行。
       </p>
       <button
         className="primary"
         onClick={() => {
-          patch(v);
+          patch({ persistent: "harness", unlimited: true });
           close();
         }}
       >

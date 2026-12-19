@@ -15,8 +15,8 @@ from orchify.harness import (
     SessionBusy,
     SessionClosed,
     SessionError,
-    Workspace,
 )
+from orchify.workspace import Workspace
 from orchify.testing import FakeLLM, final, tool_call
 
 

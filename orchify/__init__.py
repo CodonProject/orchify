@@ -40,6 +40,8 @@ from .structured import (StructuredOutputError, ask_structured, extract_json,
                          parse_structured, schema_instruction, validate)
 from .sandbox import (Sandbox, SandboxError, SandboxTimeout, run_sandboxed,
                       sandbox_tool)
+from .workspace import Workspace, WorkspaceError
+from .permissions import PermissionPolicy, PermissionRule, preset_policy
 
 __version__ = '0.1.2a1'
 
@@ -175,6 +177,11 @@ __all__ = [
     'SandboxTimeout',
     'run_sandboxed',
     'sandbox_tool',
+    'Workspace',
+    'WorkspaceError',
+    'PermissionPolicy',
+    'PermissionRule',
+    'preset_policy',
     'LLMInstrumentation',
     'instrument_llm',
 ]

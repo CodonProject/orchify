@@ -196,24 +196,29 @@ test("work list, artifact, child agent and new agent tools render", async ({
     route.fulfill({ json: state, headers: { "cache-control": "no-store" } }),
   );
   await page.goto("/");
-  await page.locator(".worklist").waitFor();
-  await expect(page.locator(".worklist")).toContainText("任务进度");
-  await expect(page.locator(".worklist")).toContainText("1 / 4");
-  await expect(page.locator(".worklist .complete")).toBeVisible();
-  await expect(page.locator(".worklist .complete")).toContainText("收集资料");
-  await expect(page.locator(".worklist .complete")).toContainText(
+  await page.getByTitle("任务进度").click();
+  const progress = page.getByRole("dialog");
+  await expect(progress).toContainText("任务进度");
+  await expect(progress.locator(".techNode.complete")).toContainText("收集资料");
+  await expect(progress.locator(".techNode.pending")).toContainText("运行基准");
+  await progress
+    .locator(".techNode.complete")
+    .filter({ hasText: "收集资料" })
+    .click();
+  await expect(progress.locator(".progressDetail")).toContainText(
     "已阅读 3 篇文档",
   );
+  await page.keyboard.press("Escape");
   // The artifact link appears both in the message and inside the collapsed
   // execution record; getByRole matches only the visible message link.
   const artifact = page.getByRole("link", { name: "报告.md" });
   await expect(artifact).toBeVisible();
   await expect(artifact).toHaveAttribute("href", "/api/file/f1");
-  await expect(page.locator(".worklist")).toBeVisible();
   await expect(page.locator(".wspill")).toContainText("默认工作区");
 
+  await page.locator(".assistant .trace > summary").first().click();
   const thinking = page.locator(".thinking");
-  await expect(thinking).toContainText("思考过程");
+  await expect(thinking).toContainText("深度思考");
   await thinking.locator("summary").click();
   await expect(thinking.locator("pre")).toContainText("先拆分目标");
   await thinking.locator("summary").click();
@@ -247,11 +252,11 @@ test("light theme tool details keep readable contrast", async ({ page }) => {
     route.fulfill({ json: state, headers: { "cache-control": "no-store" } }),
   );
   await page.goto("/");
-  const record = page.locator("details").filter({ hasText: "执行记录" });
-  await record.locator("summary").first().click();
-  const tool = record.locator(".events details").first();
+  const trace = page.locator(".assistant .trace").first();
+  await trace.locator("summary").first().click();
+  const tool = trace.locator(".traceStep").first();
   await tool.locator("summary").click();
-  const pre = tool.locator("pre");
+  const pre = tool.locator("pre").first();
   await expect(pre).toBeVisible();
   await expect(pre).toContainText('"goal": "评估可行方案"');
   const colors = await pre.evaluate((el) => {
