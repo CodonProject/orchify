@@ -159,3 +159,26 @@ def test_session_inherits_workspace_permission_option(tmp_path):
         assert 'read_file' in session.tool_names
         assert 'write_file' not in session.tool_names
         assert session.permission_policy is workspace.permission_policy
+
+
+def test_session_explicit_permission_overrides_workspace_option(tmp_path):
+    from orchify.harness import Session
+    from orchify.testing import FakeLLM, final
+
+    root = tmp_path / 'repo'
+    root.mkdir()
+    (tmp_path / 'state-explicit').mkdir()
+    workspace = Workspace(root, permission='read_only')
+    llm = FakeLLM([[final('ok')]])
+    with Session(
+        workspace,
+        llm,
+        model='gpt-4o',
+        state_dir=tmp_path / 'state-explicit',
+        compaction=False,
+        prompt_cache=False,
+        permission='workspace_write',
+    ) as session:
+        assert session.permission == 'workspace_write'
+        assert 'write_file' in session.tool_names
+        assert workspace.permission == 'workspace_write'

@@ -322,9 +322,11 @@ A session owns one :class:`~orchify.workspace.Workspace`, one
         checkpoints: Save completed-step checkpoints to
             ``<state_dir>/checkpoints/*.jsonl``.
         permission: One of ``read_only``, ``workspace_write`` (default) or
-            ``full_access``.
+            ``full_access``. When both permission arguments are omitted, a
+            permission option set on the supplied :class:`Workspace` is used.
         permission_policy: Custom :class:`PermissionPolicy`; mutually exclusive
-            with ``permission``.
+            with ``permission``. An explicit Session-level permission overrides
+            the Workspace's option.
         profile: Built-in profile name (``'coding'`` or ``'research'``), a
             profile object, or None for the default ``'coding'`` profile.
         profile_config: Optional configuration for a built-in profile.

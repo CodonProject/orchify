@@ -37,9 +37,17 @@ from orchify import Tool
 from orchify.permissions import PermissionPolicy
 from orchify.workspace import Workspace
 from orchify.mcp import MCPClient
-from orchify.harness.shell import command_env
+from orchify.command import CommandExecutor
+from orchify.plugins.commands import build_command_tools
 from orchify.patch import patch_paths
-from orchify.process import detach_kwargs, kill_tree
+from orchify.tool_catalog import (
+    BACKGROUND_COMMAND_TOOLS,
+    COMMAND_CONTROL_TOOLS,
+    COMMAND_TOOL_NAMES,
+    FILE_TOOL_NAMES,
+    PATH_WRITE_TOOLS,
+    READ_TOOLS,
+)
 
 HOME = Path(os.getenv("HARNESS_HOME", ROOT / ".cache/web-local")).resolve()
 WORK = Path(os.getenv("HARNESS_WORKSPACE", ROOT)).resolve()
@@ -387,8 +395,8 @@ for r in items["runs"].values():
             approval=None,
             error="服务重启，检查操作记录后手动恢复",
         )
-READ = ["read_file", "glob", "grep"]
-WRITE = ["write_file", "edit_file"]
+READ = list(READ_TOOLS)
+WRITE = list(PATH_WRITE_TOOLS)
 AGENT_TOOLS = ["present_file", "spawn_agent", "manage_work", "stop_persistent"]
 TOOLSET = (
     AGENT_TOOLS
@@ -406,32 +414,21 @@ TOOLSET = (
         "ask_human",
         "remember",
         "browse_page",
-        "start_command",
-        "wait_command",
-        "command_status",
-        "stop_command",
     ]
+    + list(BACKGROUND_COMMAND_TOOLS)
 )
-RESEARCH_TOOLS = [
-    "web_search",
-    "web_read",
-    "read_file",
-    "write_file",
-    "edit_file",
-    "apply_patch",
-    "glob",
-    "grep",
-    "manage_work",
-    "set_plan",
-    "present_file",
-    "spawn_agent",
-    "stop_persistent",
-    "run_command",
-    "start_command",
-    "wait_command",
-    "command_status",
-    "stop_command",
-]
+RESEARCH_TOOLS = (
+    ["web_search", "web_read"]
+    + list(FILE_TOOL_NAMES)
+    + [
+        "manage_work",
+        "set_plan",
+        "present_file",
+        "spawn_agent",
+        "stop_persistent",
+    ]
+    + list(COMMAND_TOOL_NAMES)
+)
 RESEARCH_INSTRUCTIONS = (
     " Deep research mode is active and keeps running until the operator stops it. "
     "Investigate the user's question thoroughly with the available tools: plan the "
@@ -1067,95 +1064,6 @@ def public_soup(url):
     return BeautifulSoup(bytes(buf), "html.parser")
 
 
-def _command_tail(text, limit):
-    text = str(text or "")
-    return text if len(text) <= limit else "…[earlier output omitted]…\n" + text[-limit:]
-
-
-class CommandJob:
-    """One background shell process with buffered stdout/stderr."""
-
-    def __init__(self, job_id, command, cwd):
-        self.id = job_id
-        self.command = command
-        self.started = time.monotonic()
-        self.stdout = ""
-        self.stderr = ""
-        self.lock = threading.Lock()
-        self.stopped = False
-        try:
-            self.process = subprocess.Popen(
-                command,
-                shell=True,
-                cwd=str(cwd),
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                env=command_env(),
-                **detach_kwargs(),
-            )
-        except OSError as exc:
-            raise RuntimeError(f"cannot start command: {exc}") from exc
-        self.readers = [
-            threading.Thread(
-                target=self._drain, args=(self.process.stdout, True), daemon=True
-            ),
-            threading.Thread(
-                target=self._drain, args=(self.process.stderr, False), daemon=True
-            ),
-        ]
-        for reader in self.readers:
-            reader.start()
-
-    def _drain(self, stream, is_stdout):
-        try:
-            while True:
-                chunk = stream.readline()
-                if not chunk:
-                    break
-                text = chunk.decode("utf-8", errors="replace")
-                with self.lock:
-                    if is_stdout:
-                        self.stdout = (self.stdout + text)[-200000:]
-                    else:
-                        self.stderr = (self.stderr + text)[-200000:]
-        except (OSError, ValueError):
-            pass
-        finally:
-            try:
-                stream.close()
-            except OSError:
-                pass
-
-    def stop(self):
-        if self.process.poll() is None:
-            self.stopped = True
-            try:
-                kill_tree(self.process)
-            except Exception:
-                try:
-                    self.process.kill()
-                except Exception:
-                    pass
-
-    def status(self):
-        code = self.process.poll()
-        if code is not None:
-            for reader in self.readers:
-                reader.join(timeout=0.5)
-        with self.lock:
-            stdout, stderr = self.stdout, self.stderr
-        return {
-            "id": self.id,
-            "command": self.command[:300],
-            "state": "stopped" if self.stopped else ("running" if code is None else "exited"),
-            "exit_code": code,
-            "elapsed_seconds": round(time.monotonic() - self.started, 2),
-            "stdout": _command_tail(stdout, 8000),
-            "stderr": _command_tail(stderr, 4000),
-        }
-
-
 class Runtime:
     def __init__(self, r):
         self.r = r
@@ -1170,8 +1078,7 @@ class Runtime:
         self.stop_reason = ""
         self.thinking = ""
         self.round_thinking = ""
-        self.commands = {}
-        self.command_seq = 0
+        self.command_executor = None
         self.autonomous = bool(
             (
                 self.cfg.get("persistent") == "harness"
@@ -1291,9 +1198,7 @@ class Runtime:
                     "manage_work",
                     "stop_persistent",
                     "spawn_agent",
-                    "wait_command",
-                    "command_status",
-                    "stop_command",
+                    *COMMAND_CONTROL_TOOLS,
                 ]
                 and not (
                     name in ("run_command", "start_command")
@@ -1638,64 +1543,6 @@ class Runtime:
                 time.sleep(0.25)
             return child["answer"] or child.get("error") or child["state"]
 
-        def start_command(command: str):
-            """Start a shell command in the background in the workspace root. Returns a process id; use wait_command to wait for it, command_status to inspect it, or stop_command to cancel it. The command runs with the local user account and is not sandboxed."""
-            text = str(command or "").strip()
-            if not text:
-                return "command must not be empty"
-            self.command_seq += 1
-            job_id = "cmd-" + str(self.command_seq)
-            try:
-                job = CommandJob(
-                    job_id, text, workspace_root(self.cfg.get("workspace"))
-                )
-            except RuntimeError as exc:
-                return str(exc)
-            self.commands[job_id] = job
-            return json.dumps(
-                {"id": job_id, "pid": job.process.pid, "state": "running"},
-                ensure_ascii=False,
-            )
-
-        def wait_command(process_id: str, timeout: float = 60):
-            """Wait up to timeout seconds (max 600) for a background command to finish. Returns state, exit_code and stdout/stderr tails; if still running, call again."""
-            job = self.commands.get(str(process_id or "").strip())
-            if job is None:
-                return "No background command " + str(process_id) + ". Use command_status to list process ids."
-            try:
-                limit = float(timeout)
-            except (TypeError, ValueError):
-                return "timeout must be a number"
-            limit = max(0.05, min(limit, 600.0))
-            deadline = time.monotonic() + limit
-            while time.monotonic() < deadline:
-                if job.process.poll() is not None or self.cancel.is_set():
-                    break
-                time.sleep(0.2)
-            return json.dumps(job.status(), ensure_ascii=False)
-
-        def command_status(process_id: str = ""):
-            """Check a background command without waiting. With an empty process_id, list all background commands for this run."""
-            key = str(process_id or "").strip()
-            if key:
-                job = self.commands.get(key)
-                if job is None:
-                    return "No background command " + key + "."
-                return json.dumps(job.status(), ensure_ascii=False)
-            return json.dumps(
-                [job.status() for job in self.commands.values()],
-                ensure_ascii=False,
-            )
-
-        def stop_command(process_id: str):
-            """Stop a background command and its child processes."""
-            key = str(process_id or "").strip()
-            job = self.commands.get(key)
-            if job is None:
-                return "No background command " + key + "."
-            job.stop()
-            return json.dumps(job.status(), ensure_ascii=False)
-
         tools = [
             Tool(fn, cache=False)
             for fn in (
@@ -1712,10 +1559,6 @@ class Runtime:
                 stop_persistent,
                 spawn_agent,
                 delegate,
-                start_command,
-                wait_command,
-                command_status,
-                stop_command,
             )
             if fn.__name__ in self.cfg["tools"]
             and (
@@ -1723,6 +1566,20 @@ class Runtime:
             )
             and (fn.__name__ != "delegate" or self.cfg.get("delegate"))
         ]
+        if self.command_executor is not None:
+            command_names = [
+                name
+                for name in BACKGROUND_COMMAND_TOOLS
+                if name in self.cfg["tools"]
+            ]
+            if command_names:
+                tools.extend(
+                    build_command_tools(
+                        self.command_executor,
+                        tools=command_names,
+                        cancel=self.cancel,
+                    ).values()
+                )
         for key in self.cfg.get("mcp", []):
             entry = get("mcp", key)
             if self.ask("MCP 连接", entry["url"]):
@@ -1896,9 +1753,10 @@ class Runtime:
                 self.settle(cap, status, p)
 
         with ExitStack() as stack:
+            ws = make_workspace(r["id"], c.get("workspace"))
+            self.command_executor = CommandExecutor(ws)
             extra = self.extras(stack)
             names = set(c["tools"]) | {t.name for t in extra}
-            ws = make_workspace(r["id"], c.get("workspace"))
             policy = PermissionPolicy(ws, [(name, "allow") for name in names])
             opts = HarnessOptions(
                 requests=None
@@ -2162,12 +2020,13 @@ class Runtime:
                 approval=None,
             )
         finally:
-            for job in list(self.commands.values()):
+            executor = self.command_executor
+            self.command_executor = None
+            if executor is not None:
                 try:
-                    job.stop()
+                    executor.close()
                 except Exception:
                     pass
-            self.commands = {}
             if (
                 r.get("remote")
                 and r["state"] in ("error", "limited")

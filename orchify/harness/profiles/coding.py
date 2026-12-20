@@ -17,19 +17,20 @@ from orchify.harness.tools import build_tools
 from orchify.harness.toolspec import ResourceBinding, ToolPack, ToolSpec
 from orchify.harness.verifier import Verifier
 from orchify.tool import Tool
+from orchify.tool_catalog import get_tool_capability
 
 
 _PERMISSION_TEXT: Dict[str, str] = {
     'read_only': (
         'read_file, glob and grep may read or search the workspace; '
-        'write_file, edit_file, apply_patch and run_command are not permitted.'
+        'write_file, edit_file, apply_patch and command tools are not permitted.'
     ),
     'workspace_write': (
         'Read/search and workspace writes are permitted; run_command '
-        'is not permitted by this preset.'
+        'and background command tools are not permitted by this preset.'
     ),
     'full_access': (
-        'Read/search, workspace writes and run_command are permitted; '
+        'Read/search, workspace writes and command tools are permitted; '
         'commands run with the local user account and can affect paths '
         'outside the workspace.'
     ),
@@ -38,18 +39,6 @@ _PERMISSION_TEXT: Dict[str, str] = {
         'only operations allowed by that policy may run.'
     ),
 }
-
-#: Tool effects and resource bindings for the built-in coding tool pack.
-_BUILTIN_SPECS: Dict[str, Tuple[Tuple[str, ...], Tuple[ResourceBinding, ...]]] = {
-    'read_file': (('read',), (ResourceBinding('path', 'path', required=True),)),
-    'write_file': (('write',), (ResourceBinding('path', 'path', required=True),)),
-    'edit_file': (('write',), (ResourceBinding('path', 'path', required=True),)),
-    'apply_patch': (('write',), ()),
-    'glob': (('read',), ()),
-    'grep': (('read',), (ResourceBinding('path', 'path', default='.'),)),
-    'run_command': (('exec',), ()),
-}
-
 
 class CodingProfile:
     '''The original coding harness, expressed as a :class:`Profile`.'''
@@ -100,8 +89,21 @@ class CodingProfile:
         )
         specs: Dict[str, ToolSpec] = {}
         for name, tool in tools.items():
-            effects, resources = _BUILTIN_SPECS[name]
-            specs[name] = ToolSpec(tool, effects=effects, resources=resources)
+            meta = get_tool_capability(name)
+            resources = tuple(
+                ResourceBinding(
+                    argument,
+                    kind,
+                    default=default,
+                    required=required,
+                )
+                for argument, kind, default, required in meta.resources
+            )
+            specs[name] = ToolSpec(
+                tool,
+                effects=meta.effects,
+                resources=resources,
+            )
         for name, tool in services.extra_tools.items():
             if name in tools:
                 raise ProfileError(f'duplicate tool name: {name}')

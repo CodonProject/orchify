@@ -7,8 +7,9 @@ The plugin exposes read/search/write/edit/patch tools bound to one
 Permission checks are optional and live on the workspace itself: create
 ``Workspace(root, permission='read_only')`` (or pass a custom
 ``PermissionPolicy``) and every file tool below is enforced at the workspace
-boundary. Approval (``ask``) decisions are handled by the Agent or harness tool
-policy layer.
+boundary. When the plugin is attached to an Agent, it installs its scoped
+workspace policy on that Agent so ``ask`` decisions reach the normal approval
+flow; tools outside the plugin are unaffected.
 
 Usage::
 
@@ -26,18 +27,11 @@ from typing import Any, Dict, Iterable, List, Optional
 
 from orchify.patch import apply_patch as apply_workspace_patch
 from orchify.plugin import Plugin
+from orchify.plugins._policy import install_workspace_permission_policy
 from orchify.tool import Tool
+from orchify.tool_catalog import FILE_TOOL_NAMES
 from orchify.workspace import Workspace, WorkspaceError
 
-
-FILE_TOOL_NAMES = (
-    'read_file',
-    'write_file',
-    'edit_file',
-    'apply_patch',
-    'glob',
-    'grep',
-)
 
 DEFAULT_READ_LINES = 2000
 DEFAULT_READ_CHARS = 80000
@@ -363,8 +357,15 @@ class FileToolsPlugin(Plugin):
             raise ValueError(
                 'unknown file tool(s): ' + ', '.join(str(item) for item in unknown)
             )
+        self._tool_names = frozenset(requested)
         for tool_name in requested:
             self.add_tool(built[tool_name])
+
+    def bind(self, agent):
+        '''Bind the plugin and install its workspace permission policy.'''
+        agent = super().bind(agent)
+        install_workspace_permission_policy(agent, self.workspace, self._tool_names)
+        return agent
 
 
 __all__ = [

@@ -2,16 +2,20 @@
 
 The workspace file tools (``read_file``, ``write_file``, ``edit_file``,
 ``apply_patch``, ``glob`` and ``grep``) now live in the official plugin
-:mod:`orchify.plugins.files`. This module keeps the historical
-:func:`build_tools` API for harness profiles and adds the harness-owned
-``run_command`` shell tool.
+:mod:`orchify.plugins.files`; the synchronous ``run_command`` tool comes from
+the official :mod:`orchify.plugins.commands` plugin builder. This module keeps
+the historical :func:`build_tools` API for harness profiles.
 '''
 
 from __future__ import annotations
 
 from typing import Dict, Optional
 
-from orchify.harness.shell import DEFAULT_COMMAND_OUTPUT, DEFAULT_COMMAND_TIMEOUT, run_command
+from orchify.command import (
+    DEFAULT_COMMAND_OUTPUT,
+    DEFAULT_COMMAND_TIMEOUT,
+    CommandExecutor,
+)
 from orchify.plugins.files import (
     APPLY_PATCH_SCHEMA,
     DEFAULT_GLOB_RESULTS,
@@ -19,30 +23,18 @@ from orchify.plugins.files import (
     DEFAULT_READ_LINES,
     DEFAULT_SEARCH_RESULTS,
     EDIT_FILE_SCHEMA,
-    FILE_TOOL_NAMES,
     GLOB_SCHEMA,
     GREP_SCHEMA,
     READ_FILE_SCHEMA,
     WRITE_FILE_SCHEMA,
     build_file_tools,
 )
-from orchify.tool import Tool
+from orchify.plugins.commands import RUN_COMMAND_SCHEMA, build_command_tools
+from orchify.tool_catalog import HARNESS_TOOL_NAMES
 from orchify.workspace import Workspace
 
 
-BUILTIN_TOOL_NAMES = FILE_TOOL_NAMES + ('run_command',)
-
-RUN_COMMAND_SCHEMA = {
-    'type': 'object',
-    'properties': {
-        'command': {
-            'type': 'string',
-            'description': 'Shell command line to run in the workspace root.',
-        },
-    },
-    'required': ['command'],
-}
-
+BUILTIN_TOOL_NAMES = HARNESS_TOOL_NAMES
 
 def build_tools(
     workspace: Workspace,
@@ -57,8 +49,8 @@ def build_tools(
     '''Create the harness tool pack bound to one workspace.
 
     File tools come from the official :mod:`orchify.plugins.files` plugin
-    builder; ``run_command`` remains harness-owned because it uses the harness
-    shell adapter.
+    builder and ``run_command`` from :mod:`orchify.plugins.commands`; the
+    harness default exposes only the synchronous command tool.
 
     Args:
         workspace (Workspace): Shared workspace and lock.
@@ -76,27 +68,13 @@ def build_tools(
         glob_limit=glob_limit,
         grep_limit=grep_limit,
     )
-
-    def run_command_tool(command: str) -> str:
-        '''Run a shell command in the workspace root.'''
-        return run_command(
-            workspace,
-            command,
-            timeout=command_timeout,
-            max_output_chars=command_output_chars,
-            extra_env=extra_command_env,
-        )
-
-    tools['run_command'] = Tool(
-        run_command_tool, name='run_command',
-        description=(
-            'Run a shell command in the workspace root (cmd.exe on Windows, '
-            '/bin/sh elsewhere). The command runs with the local user account '
-            'and is NOT sandboxed; use only when command execution is granted. '
-            'Returns exit code, stdout and stderr.'
-        ),
-        parameters_schema=RUN_COMMAND_SCHEMA, cache=False,
+    executor = CommandExecutor(
+        workspace,
+        timeout=command_timeout,
+        max_output_chars=command_output_chars,
+        extra_env=extra_command_env,
     )
+    tools.update(build_command_tools(executor, tools=('run_command',)))
     return tools
 
 

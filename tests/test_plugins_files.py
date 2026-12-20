@@ -1,8 +1,10 @@
 import pytest
 
-from orchify import Agent, Workspace
+from orchify import Agent, Tool, Workspace
+from orchify.permissions import PermissionPolicy, PermissionRule
 from orchify.plugin_manager import orchify_plugins
 from orchify.plugins import FileToolsPlugin
+from orchify.policy import ToolPolicy, ToolRule
 from orchify.testing import FakeLLM, final
 from orchify.workspace import WorkspaceError
 
@@ -63,3 +65,42 @@ def test_file_tools_plugin_can_select_tools_and_forward_workspace_options(tmp_pa
             FileToolsPlugin(root, tools=['missing_tool'])
     finally:
         orchify_plugins.unregister('files_subset_test')
+
+
+def test_file_tools_plugin_wires_workspace_permissions_into_agent(tmp_path):
+    root = tmp_path / 'repo'
+    root.mkdir()
+    probe = Workspace(root)
+    policy = PermissionPolicy(
+        probe,
+        [
+            PermissionRule(('read_file', 'glob', 'grep'), 'allow'),
+            PermissionRule('write_file', 'ask'),
+        ],
+        default='allow',
+    )
+    workspace = Workspace(root, permission_policy=policy)
+    plugin = FileToolsPlugin(workspace, name='files_ask_test')
+    orchify_plugins.register(plugin)
+    try:
+        custom = ToolPolicy([ToolRule('other', 'deny')], default='allow')
+        agent = Agent(
+            name='ask-agent',
+            llm=FakeLLM([[final('ok')]]),
+            tools=[],
+            plugins=[plugin.id],
+            tool_policy=custom,
+        )
+        orchify_plugins.attach(plugin.id, agent)
+        assert agent.tool_decision(
+            agent.tools['read_file'], {'path': 'a.txt'}
+        ).allowed
+        write = agent.tool_decision(
+            agent.tools['write_file'], {'path': 'a.txt', 'content': 'x'}
+        )
+        assert write.needs_approval
+        assert agent.tool_decision(
+            Tool(func=lambda: 'x', name='other', description='other'), {}
+        ).denied
+    finally:
+        orchify_plugins.unregister('files_ask_test')

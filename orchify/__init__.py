@@ -42,6 +42,7 @@ from .sandbox import (Sandbox, SandboxError, SandboxTimeout, run_sandboxed,
                       sandbox_tool)
 from .workspace import Workspace, WorkspaceError
 from .permissions import PermissionPolicy, PermissionRule, preset_policy
+from .command import CommandExecutor, run_command
 
 __version__ = '0.1.2a1'
 
@@ -182,6 +183,8 @@ __all__ = [
     'PermissionPolicy',
     'PermissionRule',
     'preset_policy',
+    'CommandExecutor',
+    'run_command',
     'LLMInstrumentation',
     'instrument_llm',
 ]

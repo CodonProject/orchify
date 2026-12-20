@@ -19,21 +19,15 @@ import fnmatch
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
 
 from orchify.policy import ACTIONS, ALLOW, ASK, DENY, Decision
+from orchify.tool_catalog import (
+    BUILTIN_TOOLS,
+    EXEC_TOOLS,
+    PATH_ARGUMENTS,
+    READ_TOOLS,
+    WRITE_TOOLS,
+)
 from orchify.workspace import Workspace, WorkspaceError, match_glob, valid_relative_pattern
 
-
-READ_TOOLS = ('read_file', 'glob', 'grep')
-WRITE_TOOLS = ('write_file', 'edit_file', 'apply_patch')
-EXEC_TOOLS = ('run_command',)
-BUILTIN_TOOLS = READ_TOOLS + WRITE_TOOLS + EXEC_TOOLS
-
-#: Tool argument that names the filesystem resource a path-scoped rule applies to.
-PATH_ARGUMENTS = {
-    'read_file': 'path',
-    'write_file': 'path',
-    'edit_file': 'path',
-    'grep': 'path',
-}
 
 PRESETS = ('read_only', 'workspace_write', 'full_access')
 

@@ -30,6 +30,7 @@ A Python framework for building LLM-powered AI agent orchestration systems.
 - [MCP Tools](#mcp-tools)
 - [Context and Cost Plugins](#context-and-cost-plugins)
 - [Workspace File Tools Plugin](#workspace-file-tools-plugin)
+- [Command Tools Plugin](#command-tools-plugin)
 - [Cost Visibility](#cost-visibility)
 - [Persistence and Resume](#persistence-and-resume)
 - [Telemetry](#telemetry)
@@ -897,6 +898,37 @@ constructed multiple times for different workspaces: pass a unique `name=...`
 and use that instance id with the plugin manager. Use
 `FileToolsPlugin(root, tools=['read_file', 'glob'])` to expose a subset.
 
+## Command Tools Plugin
+
+Command execution lives in the core `orchify.command` component:
+`CommandExecutor` runs synchronous commands and owns background jobs
+(`start` / `wait` / `status` / `list` / `stop` / `stop_all`), while
+`run_command` remains available for simple synchronous calls. The official
+`CommandToolsPlugin` exposes the agent tools built on it:
+
+```python
+from orchify import Agent, Workspace, orchify_plugins
+from orchify.plugins import CommandToolsPlugin
+
+plugin = CommandToolsPlugin(Workspace('.', permission='full_access'))
+orchify_plugins.register(plugin)
+
+agent = Agent(name="coder", llm=model, plugins=['command_tools'])
+```
+
+The plugin provides `run_command`, `start_command`, `wait_command`,
+`command_status` and `stop_command`; pass `tools=[...]` to expose a subset.
+Background output is buffered, waits are bounded at 600 seconds per call, and
+all jobs are stopped when the plugin unloads or an executor is closed. Command
+tools require the workspace `full_access` permission; `read_only` and
+`workspace_write` deny `EXEC_TOOLS`. Harness profiles keep the historical
+default tool set (synchronous `run_command` only), while the web gateway uses
+the same plugin builder for its background command tools.
+
+Built-in file and command tool names, effect groups, path bindings and
+control-tool lists come from `orchify.tool_catalog`; the plugins, permission
+presets, harness ToolSpecs and web gateway derive their metadata from it.
+
 ## Cost Visibility
 
 Even without `CostPlugin`, every finished run records what it cost:
@@ -1549,6 +1581,8 @@ profile manages its own policy (the research profile does).
   `permission_policy` is passed. `PermissionPolicy`, `PermissionRule` and
   `preset_policy` live in `orchify.permissions` (also exported from `orchify`);
   `orchify.harness.permissions` keeps re-exporting them for compatibility.
+  Precedence is: explicit Session `permission` / `permission_policy` >
+  the Workspace's constructor option > the coding profile default.
 * `PermissionPolicy` / `PermissionRule` expose custom allow/ask/deny rules
   with optional path scopes. Rules are enforced in code before every call and
   again inside the workspace when the effect is applied. An `ask` decision is
